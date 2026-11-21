@@ -133,6 +133,14 @@ DEFAULTS = {
     # 2026-10-23, 39 product px, after the flash was moved and the reference
     # no longer matched). Running flow measures 0.25-0.40.
     "min_product": 0.02,
+    # Record everything (Tim, 2026-11-21): a photo every interval whatever
+    # the motion check says, and the photos with too little product (or
+    # taken while the line looks stopped) recorded too -- photo, detector
+    # pixels, product share -- but with no instruction and outside every
+    # decision and lot estimate (operator_instruction null). Whatever falls
+    # down the chute goes to the bag, so its make-up matters even when the
+    # stream is thin. Off unless ~/inline_camera.json says true.
+    "record_all": False,
     # During a stop, fire the flash this often anyway: the TT520III falls
     # into a sleep only its button wakes after ~10 min without a trigger.
     "keepalive_s": 480,

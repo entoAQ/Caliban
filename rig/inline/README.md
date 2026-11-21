@@ -191,6 +191,22 @@ before that date are NoIR readings.
 blown out in some channel. Keep it to a few percent: add diffusion over the
 flash or bounce it off the lined wall if it is higher.
 
+### Record everything (off by default)
+
+With `"record_all": true` in `~/inline_camera.json`, Ariel takes a photo
+every interval whatever the motion check says. A photo with too little
+product (under `min_product`, or under the detector's 10k px), or one taken
+while the line looks stopped, is still recorded: photo, detector pixels and
+product share, with `mesures.enregistrement_seul` = `mince` / `peu_px` /
+`arret`. It gets no instruction, sends nothing to Ignition, and has
+`operator_instruction` and `estimate_pct` null, so it stays out of every
+decision and lot estimate. Pool a stretch of them afterwards from
+`mesures.yolo` (sum `meo_px` / sum `product_px` x `scale`). A photo with no
+product at all is not recorded. Readings with normal flow are unchanged.
+Expect about three flash firings a minute through stops. Remove the key, or
+set it to false, to go back; it is read on every reading, so no restart is
+needed.
+
 ### Raw cut-outs for plastic (off by default)
 
 White plastic, wheat and larva gloss all clip to the same white in the photo,

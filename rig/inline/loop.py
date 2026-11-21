@@ -451,7 +451,8 @@ def ack_runs(acks, history, decrease_below, unit="cm", reset_at=None):
     return run_cm, run
 
 
-def request_reading(reading_id, paths, covers=None, det=None, state=None):
+def request_reading(reading_id, paths, covers=None, det=None, state=None,
+                    record_only=None, record_all=False):
     """POST the photo, or a burst of them (the first as `file`, the rest as
     `more`, judged together by a group prompt), with each photo's product
     coverage when measured. Returns (reply or None,
@@ -463,6 +464,12 @@ def request_reading(reading_id, paths, covers=None, det=None, state=None):
     # adjustment describe a setting that is gone. Sent as seconds ago on this
     # Pi's own clock, so it is right even while the clock itself is not.
     data = {"reading_id": reading_id}
+    # record_all (flashcam DEFAULTS): "arret" / "mince" = record this one
+    # without an instruction; tout = record, never refuse, too little product.
+    if record_all:
+        data["tout"] = "1"
+    if record_only:
+        data["enregistrement_seul"] = record_only
     if det:
         data["detecteur"] = json.dumps(det)
     if covers and any(c is not None for c in covers):
@@ -648,9 +655,13 @@ def take_reading(state):
 
     # No flash and no analysis while nothing is moving: a stopped line, or an
     # empty chute. Too dark to tell (None) is treated as running -- a wasted
-    # reading is cheaper than a missed one.
-    if line_running(state, cam_settings) is False:
+    # reading is cheaper than a missed one. With record_all the photo is
+    # taken anyway and recorded without an instruction (flashcam DEFAULTS).
+    record_all = bool(cam_settings.get("record_all"))
+    stopped = line_running(state, cam_settings) is False
+    if stopped and not record_all:
         return IDLE_RECHECK_S
+    idle_wait = interval if record_all else IDLE_RECHECK_S
 
     try:
         path, measured = take_photo(reading_id, state)
@@ -679,16 +690,24 @@ def take_reading(state):
     cov = measured.get("coverage")
     prod = measured.get("product")
     line = state.setdefault("line", {})
+    thin = False
     if prod is not None:
         if prod < cam_settings["min_product"]:
-            log(f"{reading_id}: product share {prod:.3f} -- not analysed")
             line.update(product=False, coverage=cov)
-            return IDLE_RECHECK_S
+            if not record_all:
+                log(f"{reading_id}: product share {prod:.3f} -- not analysed")
+                return IDLE_RECHECK_S
+            log(f"{reading_id}: product share {prod:.3f} -- recorded, no instruction")
+            thin = True
     elif cov is not None and cov < cam_settings["min_coverage"]:
-        log(f"{reading_id}: product covers {cov:.0%} of the view -- not analysed")
         line.update(product=False, coverage=cov)
-        return IDLE_RECHECK_S
-    line.update(product=True, coverage=cov)
+        if not record_all:
+            log(f"{reading_id}: product covers {cov:.0%} of the view -- not analysed")
+            return IDLE_RECHECK_S
+        log(f"{reading_id}: product covers {cov:.0%} -- recorded, no instruction")
+        thin = True
+    if not thin:
+        line.update(product=True, coverage=cov)
 
     share = measured.get("ambient_share")
     if share is not None and share > AMBIENT_SHARE_WARN:
@@ -759,7 +778,10 @@ def take_reading(state):
             + f", {sum(x['ms'] for x in p) / 1000:.1f} s for {len(p)} photo(s)")
 
     try:
-        reply, error = request_reading(reading_id, paths, covers, det, state)
+        reply, error = request_reading(reading_id, paths, covers, det, state,
+                                       record_only=("arret" if stopped else "mince" if thin else None)
+                                       if record_all else None,
+                                       record_all=record_all)
     except requests.RequestException as e:
         log(f"database unreachable for {reading_id}: {type(e).__name__}: {e}")
         set_health(state, network="down",
@@ -772,9 +794,10 @@ def take_reading(state):
     if error:
         log(f"reading {reading_id} refused: {error}")
         if error.startswith("409"):
-            # Caliban saw too little product to measure: an empty chute, not a fault.
+            # Too little product to measure (or, with record_all, a reading
+            # recorded without an instruction): an empty chute, not a fault.
             state.setdefault("line", {}).update(product=False)
-            return IDLE_RECHECK_S
+            return idle_wait
         if error.startswith("422"):
             # A black or blank frame. On this rig that is nearly always the
             # flash: batteries flat, or the flash asleep.

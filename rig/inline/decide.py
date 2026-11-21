@@ -1233,6 +1233,60 @@ def previous_reply(reading_id, settings):
     return _inline_response(reading_id, done[0], settings)
 
 
+RECORD_ONLY_WHY = {
+    "arret": "Ligne vue à l'arrêt : photo enregistrée, aucune consigne.",
+    "mince": "Peu de produit : photo enregistrée, aucune consigne.",
+    "peu_px": "Peu de produit pour le détecteur : photo enregistrée, aucune consigne.",
+}
+
+
+def record_only_reading(reading_id, group, det, covers, settings, why):
+    """A photo kept for the record only (record_all on Ariel, flashcam
+    DEFAULTS): thin flow, or the line looking stopped. Recorded with
+    operator_instruction null, which keeps it out of every decision window,
+    lot estimate and SGSC view that counts readings, and with estimate_pct
+    null: ME% on a few hundred product pixels means nothing alone (an empty
+    chute once read 3909 %). The detector's pixels are kept in mesures.yolo,
+    so a thin stretch can be pooled afterwards (sum meo_px / sum product_px,
+    times scale). record() stores it, then answers 409, so the Pi does what
+    it does for too little product: no instruction, nothing to Ignition."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(group[0])).convert("RGB")
+    photo_mean, photo_std = photo_stats(img)
+    bad = unusable_photo(img)
+    if bad:
+        # A dead flash must still show as one, thin stream or not.
+        raise Refused(422, bad)
+    meo = round(sum(p["meo_px"] for p in det["photos"]), 1)
+    product = sum(p["product_px"] for p in det["photos"])
+    pieces = sum(p["meo_n"] for p in det["photos"])
+    mesures = {"enregistrement_seul": why,
+               "yolo": {**det, "meo_px": meo, "product_px": product, "meo_n": pieces,
+                        "scale": settings["yolo_scale"],
+                        "ratio_pct": round(100 * meo / product, 4) if product > 0 else None}}
+    if covers:
+        mesures["couverture"] = covers
+    row = {
+        "lot_number_text": reading_id,
+        "source": "inline",
+        "predicted_band": None,
+        "justification": RECORD_ONLY_WHY.get(why, RECORD_ONLY_WHY["mince"]),
+        "storage_path": f"inline/{reading_id}.jpg",
+        "model": "yolo-onnx (Ariel)",
+        "is_training": False,
+        "prompt_version": f"yolo-{det['version']}",
+        "repeat_count": 1,
+        "estimate_pct": None,
+        "operator_instruction": None,
+        "instruction_alert": False,
+        "escalated": False,
+        "photo_mean": photo_mean,
+        "photo_std": photo_std,
+        "mesures": mesures,
+    }
+    return {"record_only": why}, row
+
+
 def decide(data, paths):
     """(reply, row): what the screen is told and what is recorded, from the same
     fields and photos the loop would post to Caliban. row is None on a retry, when
@@ -1264,10 +1318,19 @@ def decide(data, paths):
 
     det = inline_detector(data.get("detecteur") or "", len(group))
     if det is None:
+        if data.get("tout") == "1" and (data.get("detecteur") or "").strip():
+            # record_all over a bare chute: the detector ran and found no
+            # product at all -- nothing to pool, so nothing to record.
+            raise Refused(409, "Chute vide : rien à enregistrer.")
         raise Refused(503, "Détecteur MEO absent sur Ariel : lecture non analysée.")
     product_px = sum(p["product_px"] for p in det["photos"])
-    if product_px < YOLO_MIN_PRODUCT_PX * len(det["photos"]):
-        raise Refused(409, "Pas assez de produit dans la photo : lecture non analysée.")
+    record_only = (data.get("enregistrement_seul") or "").strip() or None
+    if not record_only and product_px < YOLO_MIN_PRODUCT_PX * len(det["photos"]):
+        if data.get("tout") != "1":
+            raise Refused(409, "Pas assez de produit dans la photo : lecture non analysée.")
+        record_only = "peu_px"
+    if record_only:
+        return record_only_reading(reading_id, group, det, covers, settings, record_only)
     results, escalated, photo_mean, photo_std = yolo_band_result(group, det, settings, reading_id)
 
     since_ack_s = data.get("since_ack_s") or ""
@@ -1411,6 +1474,10 @@ def record(data, paths, api_key, log):
     except Exception as e:
         # Caliban showed the instruction even when recording failed; so does this.
         log(f"[inline recording failed] {data['reading_id']}: {type(e).__name__}: {e}")
+    if reply.get("record_only"):
+        # Recorded, but the Pi must treat it as too little product: no
+        # instruction on screen, no row for Ignition (record_only_reading).
+        raise Refused(409, f"Enregistrée sans consigne ({reply['record_only']}).")
     return reply
 
 
