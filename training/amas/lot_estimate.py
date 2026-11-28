@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import random
+import statistics
 import sys
 import urllib.error
 import urllib.parse
@@ -112,17 +113,62 @@ def loo_miss(lots, key):
     return sum(miss) / max(1, len(miss)), len(miss)
 
 
+def box_size_study(lots):
+    """The probe window's MEO measured other ways than covered area, each
+    scored like loo_miss on the rebuilt box's lots. On the old model's live
+    readings (2026-10-27) the biggest tenth of boxes -- mostly frass clumps --
+    and the smallest quarter tracked the lab worst; area capped at the 90th
+    percentile box missed by 1.72 against 2.47 for covered area. Printed
+    only: nothing here changes the scale or Ariel."""
+    areas = sorted(a for l in lots for boxes, _ in l["probe_boxes"] for a in boxes)
+    if len(areas) < 100:
+        return
+    p25, p90 = areas[len(areas) // 4], areas[len(areas) * 9 // 10]
+    ways = {"covered area (now)": None,
+            "summed box area": lambda a: a,
+            "box count": lambda a: 1,
+            "sqrt of box area": lambda a: a ** 0.5,
+            "box area capped at 90th pct": lambda a: min(a, p90),
+            "count, 25th-90th pct boxes": lambda a: p25 <= a < p90,
+            "count, smallest quarter only": lambda a: a < p25,
+            "count, biggest tenth only": lambda a: a >= p90}
+    print(f"  box sizes on these lots: 25th pct {p25:.5f}, 90th {p90:.5f} of the photo")
+    for name, f in ways.items():
+        key = "ratio"
+        if f is not None:
+            key = "size_" + name
+            for l in lots:
+                n = sum(sum(f(a) for a in boxes) for boxes, _ in l["probe_boxes"])
+                l[key] = n / max(1, sum(p for _, p in l["probe_boxes"]))
+        miss, n = loo_miss(lots, key)
+        ok = [l for l in lots if l[key]]
+        try:
+            r = statistics.correlation([l[key] for l in ok], [l["lab"] for l in ok])
+        except statistics.StatisticsError:  # fewer than 2 lots, or every lot the same
+            r = float("nan")
+        print(f"    {name:30s} miss {miss:.2f}   r {r:5.2f}   ({n} lots)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--name", default="meo")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--download-only", action="store_true")
+    # Only the scale fit and the scores use the lab, and only on the probe
+    # window, so by default only lab lots' probe readings are measured --
+    # about a third of the photos. --whole-bag measures every lot's whole bag
+    # too, for the "whole bag" column (slower: hours more on a full run).
+    ap.add_argument("--whole-bag", action="store_true")
     args = ap.parse_args()
 
     url = os.environ["SUPABASE_URL"].rstrip("/")
     key = os.environ["SUPABASE_SERVICE_KEY"]
     auth = {"apikey": key, "Authorization": f"Bearer {key}"}
     lots = [l for l in fetch_lots(url, auth) if l["lot"] >= FIRST_LOT and l["lot"] not in EXCLUDED_LOTS]
+    if not args.whole_bag:
+        lots = [l for l in lots if l["lab"] is not None]
+        for l in lots:
+            l["whole"] = l["readings"]
     CACHE.mkdir(parents=True, exist_ok=True)
     got = gone = 0
     for lot in lots:
@@ -146,6 +192,8 @@ def main():
         sys.exit(f"No model for Ariel in {onnx.parent} (train_meo.py makes it).")
     meo_detect.use(onnx)
     meo_detect.CONF = args.conf
+    # Every box, not just the ones Ariel sends: the box-size study below.
+    meo_detect.MAX_BOXES = 10 ** 6
     data = ROOT / "amas_yolo"
     trained = {json.loads((ROOT / "amas" / "tiles" / "tiles.json").read_text(encoding="utf-8"))[f.name]["lot_number"]
                for f in (data / "images" / "train").glob("*.jpg")}
@@ -160,6 +208,9 @@ def main():
     # And without the dust strip (meo_detect.STRIP, inline_settings.
     # exclude_strip): a third scale, and how steady the strip's share is.
     clean, strip = {}, {}
+    # Each photo's MEO box areas (fractions of the photo), for the box-size
+    # study.
+    sizes = {}
 
     def photo(path):
         # IL-YYYYMMDD-HHMMSS, burst photos -2, -3 ... about 12 s apart.
@@ -169,13 +220,14 @@ def main():
         c = m.get("clean") or m
         clean[path.name] = (c["meo_px"], c["product_px"])
         strip[path.name] = (m["strip"]["meo_px"], m["strip"]["product_px"])
+        sizes[path.name] = [(b[2] - b[0]) * (b[3] - b[1]) for b in m["boxes"]]
         return m["meo_px"], m["product_px"]
 
     def pooled(pr):
         return 100 * sum(m for m, _ in pr) / max(1, sum(p for _, p in pr)) if pr else None
 
     for lot in lots:
-        measured, cleaned, stripped = {}, {}, {}
+        measured, cleaned, stripped, boxed = {}, {}, {}, {}
         for rid, paths in lot["whole"]:
             ok = [CACHE / Path(p).name for p in paths if (CACHE / Path(p).name).exists()]
             ms = [photo(p) for p in ok]
@@ -183,10 +235,13 @@ def main():
                 measured[rid] = (sum(m for m, _ in ms), sum(p for _, p in ms))
                 cleaned[rid] = (sum(clean[p.name][0] for p in ok), sum(clean[p.name][1] for p in ok))
                 stripped[rid] = (sum(strip[p.name][0] for p in ok), sum(strip[p.name][1] for p in ok))
+                boxed[rid] = [a for p in ok for a in sizes[p.name]]
+        # The probe window's readings as (box areas, product px).
+        lot["probe_boxes"] = [(boxed[rid], measured[rid][1]) for rid, _ in lot["readings"] if rid in measured]
         lot["per_reading"] = [measured[rid] for rid, _ in lot["readings"] if rid in measured]
         lot["ratio"] = pooled(lot["per_reading"])
-        lot["whole_ratio"] = pooled(list(measured.values()))
-        lot["whole_n"] = len(measured)
+        lot["whole_ratio"] = pooled(list(measured.values())) if args.whole_bag else None
+        lot["whole_n"] = len(measured) if args.whole_bag else 0
         lot["clean_ratio"] = pooled([cleaned[rid] for rid, _ in lot["readings"] if rid in cleaned])
         probe = [rid for rid, _ in lot["readings"] if rid in stripped]
         lot["strip_ratio"] = pooled([stripped[rid] for rid in probe])
@@ -232,6 +287,7 @@ def main():
         for l in now:
             print(f"    {l['lot']}: lab {l['lab']:5.2f}   strip's share of MEO {100 * l['strip_share'][0]:3.0f}%, "
                   f"of product {100 * l['strip_share'][1]:3.0f}%")
+        box_size_study(now)
     print()
     # For retrain.ps1: the scale goes into Caliban's inline_settings.yolo_scale
     # -- yolo_scale_dust instead, when dust_mask is turned on with it, and
@@ -256,8 +312,9 @@ def main():
         rows.append({"lot": l["lot"], "used": used, "readings": len(pr), "estimate": round(est, 3),
                      "lab": l["lab"], "whole_bag": round(k * l["whole_ratio"], 3) if l["whole_ratio"] else None})
         lab = f"{l['lab']:5.2f}   {band(l['lab']):6s}" if l["lab"] is not None else "  -            "
+        whole = f"{k * l['whole_ratio']:6.2f} ({l['whole_n']})" if l["whole_ratio"] else "     -"
         print(f"{l['lot']:15s} {used:10s} {len(pr):5d}   {est:6.2f}   {bs[100]:5.2f}-{bs[900]:5.2f}   "
-              f"{band(est):7s} {lab}   {k * l['whole_ratio']:6.2f} ({l['whole_n']})")
+              f"{band(est):7s} {lab}   {whole}")
     (ROOT / "amas_runs" / args.name / "lots.json").write_text(
         json.dumps({"yolo_scale": round(k, 3), "lots": rows}, indent=1), encoding="utf-8")
 

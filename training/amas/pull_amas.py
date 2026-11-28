@@ -11,11 +11,20 @@ For every lot with a lab ME%, takes the inline photos taken since --since
 of its probe window (lot_windows(): the last 45 minutes of the bag, the part
 the lab's sample comes from), burst photos included. From those it measures the product share of up to
 3 x --per-lot evenly spaced photos (warm, saturated pixels, rig/inline/
-flashcam.py product_share), drops empty-chute ones and keeps --per-lot spread
+flashcam.py product_share), drops empty-chute and over-stocked ones
+(sync_amas.OVERSTOCKED: piled too deep to see MEO) and keeps the rest spread
 evenly from lightest to heaviest flow.
 
+Selective by default (Tim, 2026-11-09: the queue grew faster than it was
+labelled): labels only help where the model is wrong, so a lot whose live
+camera reading (probe-window mean) misses the lab by more than --bad-miss
+gets --per-bad-lot photos, a lot it already reads well --per-ok-lot. Lots
+already in amas_photos.json are left as they are. --per-lot N takes N from
+every lot, as before.
+
 Photos go to INLINE_LABELING_DIR/amas/, the choice to amas_photos.json in
-the same folder, which sync_amas.py turns into Label Studio tasks. Photos
+the same folder; tile_amas.py cuts them and `sync_amas.py <lot>` queues
+the lots you name (nothing is queued without a name). Photos
 already on disk are not downloaded again; Supabase keeps review copies only
 a few days, so older lots may be short.
 
@@ -23,8 +32,9 @@ Needs SUPABASE_URL and SUPABASE_SERVICE_KEY, and numpy + opencv for the
 product share.
 
 Usage:
-    python pull_amas.py                  # new lots since the box rebuild, 19 photos each
-    python pull_amas.py --per-lot 25
+    python pull_amas.py                  # new lots since the box rebuild: 6 photos if the
+                                         # camera missed the lab by > 2 points, else 1
+    python pull_amas.py --per-lot 25     # 25 from every new lot
     python pull_amas.py --training 50    # 50 photos since the box rebuild, no lab needed
 """
 
@@ -54,7 +64,7 @@ CHUTE_MOUNTED = "2026-10-13T12:30:00Z"
 REFOCUSED = "2026-10-18T14:20:00Z"
 # Superseded as the default by the box rebuild (2026-10-24), when the photos
 # changed look again; the refocus stays for --since by hand.
-from sync_amas import CURRENT_LOOK  # noqa: E402
+from sync_amas import CURRENT_LOOK, OVERSTOCKED  # noqa: E402
 # Lot windows, from the bagging scale's trace (2026-10-19, 51 bags over
 # 10-15..10-18): the operator confirms a lot about 2 minutes after its last
 # top-up, and product reaches the scale 0-2 minutes after passing Ariel. So a
@@ -118,7 +128,7 @@ def pick(photos, n, url, auth):
             except urllib.error.HTTPError:
                 continue   # review copy already gone
         share = product_share(dest)
-        if share is not None and share >= EMPTY:
+        if share is not None and EMPTY <= share <= OVERSTOCKED:
             measured.append((share, dest.name, rid, taken))
     measured.sort()
     k = min(len(measured), n)
@@ -127,7 +137,11 @@ def pick(photos, n, url, auth):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--per-lot", type=int, default=19)
+    ap.add_argument("--per-lot", type=int, default=None, help="N photos from every lot (no selection)")
+    ap.add_argument("--per-bad-lot", type=int, default=6)
+    ap.add_argument("--per-ok-lot", type=int, default=1)
+    ap.add_argument("--bad-miss", type=float, default=2.0,
+                    help="points of ME%% between the camera's probe-window mean and the lab")
     ap.add_argument("--since", default=CURRENT_LOOK,
                     help="only photos from this time on, UTC (default: the box rebuild, sync_amas.CURRENT_LOOK)")
     ap.add_argument("--training", type=int, default=0, metavar="N",
@@ -168,7 +182,7 @@ def main():
         latest.setdefault((r["lot_id"], r["test_id"]), r["result_value"])
 
     rows = rest("vision_band_estimates", [
-        ("select", "lot_number_text,created_at,storage_path,mesures"),
+        ("select", "lot_number_text,created_at,storage_path,mesures,estimate_pct"),
         ("source", "eq.inline"), ("excluded_reason", "is.null"), ("storage_path", "not.is.null"),
         ("operator_instruction", "not.is.null"), ("created_at", f"gte.{args.since}"),
         ("order", "created_at")])
@@ -194,31 +208,50 @@ def main():
         return
 
     from sync_amas import EXCLUDED_LOTS
+    pulled = {d.get("lot_number") for d in index.values()}
+    counts = {"bad": 0, "ok": 0, "already": 0}
     for lot, (_, start, end) in zip(lots, lot_windows([ts(l["packaged_at"]) for l in lots])):
         wt = latest.get((lot["id"], tests["me_organic_wt"]))
         den = latest.get((lot["id"], tests["bulk_density"]))
         if wt is None or not den or lot["lot_number"] in EXCLUDED_LOTS:
             continue
         lab = round(100 * wt / den, 2)
+        if args.per_lot is None and lot["lot_number"] in pulled:
+            counts["already"] += 1
+            continue
 
-        photos = []   # (reading_id, storage path, taken_at), bursts in full
+        photos, est = [], []   # (reading_id, storage path, taken_at), bursts in full
         for r in rows:
             if start < ts(r["created_at"]) <= end:
                 group = (r.get("mesures") or {}).get("groupe") or [r["storage_path"]]
                 photos += [(r["lot_number_text"], p, r["created_at"]) for p in group]
+                if r.get("estimate_pct") is not None:
+                    est.append(float(r["estimate_pct"]))
         if not photos:
             continue
+        cam = round(sum(est) / len(est), 2) if est else None
+        if args.per_lot is not None:
+            n = args.per_lot
+        else:
+            bad = cam is None or abs(cam - lab) > args.bad_miss
+            n = args.per_bad_lot if bad else args.per_ok_lot
+            counts["bad" if bad else "ok"] += 1
 
         photos = [ph for ph in photos if Path(ph[1]).name not in reference]
-        measured, keep = pick(photos, args.per_lot, url, auth)
+        measured, keep = pick(photos, n, url, auth)
         for share, name, rid, taken in keep:
             index[name] = {"photo": name, "reading_id": rid, "taken_at": taken,
-                           "lot_number": lot["lot_number"], "lab_me_pct": lab, "product_share": share}
-        print(f"{lot['lot_number']}  lab {lab:5.2f}  {len(photos):4d} photos in window, "
+                           "lot_number": lot["lot_number"], "lab_me_pct": lab, "product_share": share,
+                           "cam_probe_pct": cam}
+        print(f"{lot['lot_number']}  lab {lab:5.2f}  camera {cam if cam is not None else '-':>5}  "
+              f"{len(photos):4d} photos in window, "
               f"{len(measured):3d} measured, {len(keep):2d} kept  (flow {keep[0][0] if keep else 0:.2f}"
               f"-{keep[-1][0] if keep else 0:.2f})", flush=True)
 
     INDEX.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
+    if args.per_lot is None:
+        print(f"new lots: {counts['bad']} missed by more than {args.bad_miss} ({args.per_bad_lot} photos each), "
+              f"{counts['ok']} read well ({args.per_ok_lot} each); {counts['already']} pulled before, left alone")
     print(f"{len(index)} photos in {INDEX}")
 
 

@@ -840,6 +840,11 @@ def take_reading(state):
         "turn_unit": reply.get("turn_unit") or "cm",
         "turn_basis": reply.get("turn_basis"),
         "settle_left_s": reply.get("settle_left_s") or 0,
+        # A turn held by the dryer gate (decide.gate_hold_reason): "arret" or
+        # "redemarrage", and seconds since the gate's last opening.
+        "gate_hold": reply.get("gate_hold"),
+        "gate_quiet_s": reply.get("gate_quiet_s"),
+        "gate_restart_hold_s": reply.get("gate_restart_hold_s"),
     }
     state["mode"] = reply.get("mode") or "shadow"
     state["thresholds"] = reply.get("thresholds") or state.get("thresholds")

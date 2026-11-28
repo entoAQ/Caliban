@@ -13,15 +13,24 @@ Nested boxes are dropped: where a box lies mostly (NESTED, 60%) inside a
 more confident box of the same class, only the confident one is kept. The
 YOLO11 models' own NMS (IoU 0.7) lets a box drawn around a whole clump and
 a second around part of it both through -- 425 such pairs in the pre-fills
-of 2026-10-25 -- and each one left unfixed is a doubled label.
+of 2026-10-25 -- and each one left unfixed is a doubled label. Two boxes of
+different classes on the same piece (overlaps_amas.py) are cut down to the
+more confident one the same way, and a colour-check Plastique spot beats a
+model box on the same piece.
 --tidy applies the same to the pre-fills already in Label Studio, without
 running a model.
+
+Tiles with colour-check plastic spots (tiles.json plastic_boxes, from
+add_plastic_photos.py) keep them as Plastique boxes next to the model's.
+--new-only pre-fills only the tiles the model has not pre-filled yet (e.g.
+just added by sync_amas.py), leaving the others' pre-fills as they are.
 
 Usage:
     python prelabel_amas.py                    # model from amas_runs/meo
     python prelabel_amas.py --name meo --conf 0.3
     python prelabel_amas.py --dry-run          # count boxes, change nothing
     python prelabel_amas.py --tidy             # drop nested boxes from the existing pre-fills
+    python prelabel_amas.py --name meo-nodust-20261026 --new-only
 """
 
 import argparse
@@ -35,23 +44,29 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "labelstudio"))
 sys.path.insert(0, str(HERE.parents[1] / "rig" / "inline"))
 from common import ROOT, ls  # noqa: E402
-from sync_amas import AMAS, find_project  # noqa: E402
+import json  # noqa: E402
+from sync_amas import AMAS, find_project, plastic_boxes  # noqa: E402
 import meo_detect  # noqa: E402
+from overlaps_amas import SAME, iou  # noqa: E402
 
-CLASSES = ["MEO", "Peau", "Incertain", "Bicolore", "Poussière"]
+CLASSES = ["MEO", "Peau", "Incertain", "Bicolore", "Poussière", "Plastique"]
 NESTED = 0.6   # share of the smaller box's area inside the other
 
 
 def drop_nested(boxes):
     """[(class, x0, y0, x1, y1, score)] -> the same without any box that lies
-    NESTED or more inside a more confident box of the same class."""
+    NESTED or more inside a more confident box of the same class, or covers
+    the same piece (overlaps_amas.SAME) as a more confident box of any class:
+    the model's NMS is per class, so it lets MEO and Peau through on one
+    larva, and the top box hides the other on the labelling screen."""
     kept = []
     for b in sorted(boxes, key=lambda b: -b[5]):
         c, x0, y0, x1, y1 = b[:5]
         area = max((x1 - x0) * (y1 - y0), 1e-9)
-        if not any(k[0] == c and
-                   max(0, min(x1, k[3]) - max(x0, k[1])) * max(0, min(y1, k[4]) - max(y0, k[2]))
-                   >= NESTED * min(area, (k[3] - k[1]) * (k[4] - k[2]))
+        if not any((k[0] == c and
+                    max(0, min(x1, k[3]) - max(x0, k[1])) * max(0, min(y1, k[4]) - max(y0, k[2]))
+                    >= NESTED * min(area, (k[3] - k[1]) * (k[4] - k[2])))
+                   or iou((x0, y0, x1, y1), k[1:5]) >= SAME
                    for k in kept):
             kept.append(b)
     return kept
@@ -100,6 +115,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="pre-fill even when the model looks far off")
     ap.add_argument("--tidy", action="store_true", help="only drop nested boxes from the existing pre-fills")
+    ap.add_argument("--new-only", action="store_true",
+                    help="only tiles without a model pre-fill yet; the others are left as they are")
     args = ap.parse_args()
     if args.tidy:
         tidy(unlabelled()[1], args.dry_run)
@@ -116,6 +133,10 @@ def main():
         a = np.asarray(Image.open(path).convert("RGB"))
         return a.shape[0], a.shape[1], drop_nested(meo_detect.detect_tiles([a])[0])
     pid, todo = unlabelled()
+    if args.new_only:
+        todo = [t for t in todo if not any(isinstance(p, dict) and p.get("model_version") != "screen_plastic"
+                                           for p in t.get("predictions") or [])]
+    tiles = json.loads((AMAS / "tiles" / "tiles.json").read_text(encoding="utf-8"))
     if not todo:
         # Label Studio refuses a project model_version no prediction carries.
         print("No unlabelled tiles to pre-fill.")
@@ -133,6 +154,10 @@ def main():
     for i, t in enumerate(todo):
         img = AMAS / "tiles" / t["data"]["tile"]
         h, w, found = predict(img)
+        # A colour-check plastic spot wins over a model box on the same piece:
+        # the models before 2026-11-03 never saw a Plastique label.
+        spots = [(x, y, x + bw, y + bh) for x, y, bw, bh in tiles.get(t["data"]["tile"], {}).get("plastic_boxes") or []]
+        found = [f for f in found if not any(iou(tuple(float(v) for v in f[1:5]), s) >= SAME for s in spots)]
         result = []
         for c, x0, y0, x1, y1, s in found:
             # numpy's floats do not go through json.dumps (the YOLO11 export
@@ -143,6 +168,7 @@ def main():
                            "value": {"x": 100 * x0 / w, "y": 100 * y0 / h, "width": 100 * (x1 - x0) / w,
                                      "height": 100 * (y1 - y0) / h, "rotation": 0,
                                      "rectanglelabels": [CLASSES[int(c)]]}})
+        result += plastic_boxes(tiles.get(t["data"]["tile"], {}))
         n_boxes += len(result)
         if not args.dry_run:
             for old in t.get("predictions") or []:

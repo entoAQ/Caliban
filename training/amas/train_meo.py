@@ -60,7 +60,13 @@ TILES = ROOT / "amas" / "tiles"
 RUNS = ROOT / "amas_runs"
 ARCHES = ("yolox-tiny", "yolox-nano")
 WEIGHTS_URL = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/{}.pth"
-CLASSES = 5  # MEO / Peau / Incertain / Bicolore / Poussière (data.yaml)
+# As many outputs as export_amas.py's data.yaml names: MEO / Peau / Incertain
+# / Bicolore / Poussière / Plastique since plastic was added (2026-11-03). A
+# box of a class the model has no output for stops the training.
+CLASSES = sum(1 for line in (DATA / "data.yaml").read_text(encoding="utf-8").splitlines()
+              if line.startswith("  ") and ":" in line) if (DATA / "data.yaml").exists() else 6
+# Tiles with this many MEO boxes or more count as crowded (--crowded).
+CROWDED_MIN = 6
 SIZE = meo_detect.SIZE
 MAX_LABELS = 120
 
@@ -179,7 +185,7 @@ def build_model(arch):
     coco = {k: v for k, v in load_checkpoint(start)["model"].items() if k in own and v.shape == own[k].shape}
     model.load_state_dict(coco, strict=False)
     print(f"started from COCO weights: {len(coco)}/{len(own)} tensors "
-          f"(the rest is the 4-class output, learnt here)", flush=True)
+          f"(the rest is the {CLASSES}-class output, learnt here)", flush=True)
     return model, torch
 
 
@@ -214,6 +220,9 @@ def main():
     ap.add_argument("--arch", choices=ARCHES, default="yolox-tiny")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--conf", type=float, default=0.25, help="detection threshold for the lot check")
+    ap.add_argument("--crowded", type=int, default=1, metavar="N",
+                    help=f"show tiles with {CROWDED_MIN}+ MEO boxes N times per round (2026-11-07: only 109 "
+                         "of ~1960 labelled tiles were that crowded, and the model missed more MEO on them)")
     args = ap.parse_args()
 
     model, torch = build_model(args.arch)
@@ -223,10 +232,13 @@ def main():
     rng = random.Random(0)
     train = load_split("train")
     print(f"{len(train)} training tiles, {sum(len(b) for _, b in train)} boxes", flush=True)
+    crowded = [i for i, (_, b) in enumerate(train) if (b[:, 0] == 0).sum() >= CROWDED_MIN]
+    if args.crowded > 1:
+        print(f"{len(crowded)} crowded tiles ({CROWDED_MIN}+ MEO) shown {args.crowded} times a round", flush=True)
 
     out = RUNS / args.name
     (out / "weights").mkdir(parents=True, exist_ok=True)
-    per_epoch = math.ceil(len(train) / args.batch)
+    per_epoch = math.ceil((len(train) + (args.crowded - 1) * len(crowded)) / args.batch)
     lr = 0.01 / 64 * args.batch
     # The last rounds without mosaics, on tiles as Ariel sees them (YOLOX's
     # recipe: no_aug_epochs).
@@ -258,7 +270,7 @@ def main():
         for epoch in range(first, args.epochs):
             model.train()
             use_mosaic = epoch < args.epochs - plain_epochs
-            order = list(range(len(train)))
+            order = list(range(len(train))) + crowded * (args.crowded - 1)
             rng.shuffle(order)
             t0, sums = time.monotonic(), np.zeros(4)
             for s in range(0, len(order), args.batch):

@@ -21,7 +21,8 @@
 # Cut off part-way (laptop asleep, window closed)? Run it again with the
 # -Name it printed at the start: the training carries on from its last round.
 #   ... -NoDust     train without the Poussière boxes (dust left to Ariel's dust mask)
-param([int]$Epochs = 30, [string]$Arch = "yolox-tiny", [string]$Name = "", [switch]$NoDust)
+#   ... -Crowded 3  show tiles with 6+ MEO boxes 3 times a round (train_meo.py --crowded)
+param([int]$Epochs = 30, [string]$Arch = "yolox-tiny", [string]$Name = "", [switch]$NoDust, [int]$Crowded = 1)
 # Not "Stop": Python writes its progress to stderr, which Windows PowerShell
 # would then treat as a failure. Each step checks the exit code instead.
 $ErrorActionPreference = "Continue"
@@ -48,7 +49,7 @@ function Step($title, $script, $arguments) {
 
 Write-Host "Retraining as $name (log: $log)"
 Step "1/6 Export labelled tiles" "export_amas.py" $(if ($NoDust) { @("--no-dust") } else { @() })
-Step "2/6 Train $Arch ($Epochs rounds)" "train_meo.py" @("--epochs", $Epochs, "--name", $name, "--arch", $Arch)
+Step "2/6 Train $Arch ($Epochs rounds)" "train_meo.py" @("--epochs", $Epochs, "--name", $name, "--arch", $Arch, "--crowded", $Crowded)
 Step "3/6 Lot estimates and scale" "lot_estimate.py" @("--name", $name)
 
 Write-Host "`n=== 4/6 Scale into the holding folder ===" -ForegroundColor Cyan

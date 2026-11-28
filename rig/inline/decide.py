@@ -34,6 +34,7 @@ import json
 import os
 import re
 import statistics
+import time
 from decimal import Decimal
 
 DB_URL = os.environ.get("ARIEL_RIG_DB_URL", "")
@@ -268,6 +269,31 @@ INLINE_DEFAULTS = {
     # readings' prompt_version gets "+sud", so a window never pools them
     # with readings measured on the crop.
     "read_south": False,
+    # No turn while the line is running dry or refilling (gate_hold_reason).
+    # Before showing a turn, the Pi asks the dryer gate's openings of the last
+    # 45 min (ariel_gate_request -> the Ignition bridge on Prosperos-island ->
+    # historian tag 3296). The gate opens every ~2 min while the dryer feeds
+    # the line; 11-08..11-22 the chute stayed full ~4 min after its last
+    # opening, then thinned and read high (ME% 5.5 at 8-10 min), and long
+    # stops then read low (DIMINUER 2.5x as often). 179 of 459 confirmed turns
+    # were made in the 10 min before a stop or during it; this would have held
+    # 120 of them, holding 8.7% of normal running time.
+    #   gate_hold_after_s    quiet this long: hold every turn ("arret")
+    #   gate_hold_max_s      ...up to this: quiet longer than that, the gate is
+    #                        not what feeds the line (11-16: no openings all
+    #                        day, bags filling) and the normal rules apply
+    #   gate_stop_s          a gap this long before an opening is a stop...
+    #   gate_restart_hold_s  ...and turns stay held this long after that
+    #                        opening, while the destoner's bed refills
+    #                        ("redemarrage"; the first 3 min read 3.3)
+    #   gate_wait_s          how long to wait for the bridge's answer; none:
+    #                        the turn is shown as it would be without this
+    "gate_hold": False,
+    "gate_hold_after_s": 240,
+    "gate_hold_max_s": 1800,
+    "gate_stop_s": 600,
+    "gate_restart_hold_s": 360,
+    "gate_wait_s": 5,
 }
 
 
@@ -611,7 +637,8 @@ def inline_settings():
                     "decision_window_min", "group_size", "group_spacing_s", "group_max",
                     "settle_min", "turn_max_cm", "turn_run_max_cm", "decrease_pause_min",
                     "decrease_max_in_row", "turn_max_qt", "turn_run_max_qt", "interval_s",
-                    "window_gap_s"):
+                    "window_gap_s", "gate_hold_after_s", "gate_hold_max_s", "gate_stop_s",
+                    "gate_restart_hold_s", "gate_wait_s"):
             try:
                 settings[key] = int(overrides[key])
             except (KeyError, TypeError, ValueError):
@@ -628,7 +655,7 @@ def inline_settings():
             except (KeyError, TypeError, ValueError):
                 pass
         for key in ("offline_alert", "teams", "ai_fallback", "adaptive_turns", "dust_mask", "decision_drop_one",
-                    "interval_always", "settle_break",
+                    "interval_always", "settle_break", "gate_hold",
                     "exclude_strip", "read_south"):
             if isinstance(overrides.get(key), bool):
                 settings[key] = overrides[key]
@@ -663,6 +690,12 @@ def inline_settings():
     settings["decision_max_age_min"] = max(5, min(240, settings["decision_max_age_min"]))
     settings["settle_min"] = max(0, min(30, settings["settle_min"]))
     settings["window_gap_s"] = max(0, min(3600, settings["window_gap_s"]))
+    # The bridge returns 45 min of openings: nothing past that can be judged.
+    settings["gate_hold_after_s"] = max(150, min(1800, settings["gate_hold_after_s"]))
+    settings["gate_hold_max_s"] = max(settings["gate_hold_after_s"], min(2400, settings["gate_hold_max_s"]))
+    settings["gate_stop_s"] = max(240, min(1800, settings["gate_stop_s"]))
+    settings["gate_restart_hold_s"] = max(0, min(1800, settings["gate_restart_hold_s"]))
+    settings["gate_wait_s"] = max(1, min(10, settings["gate_wait_s"]))
     settings["decrease_min_cover"] = max(0.0, min(1.0, settings["decrease_min_cover"]))
     settings["turn_gain_per_cm"] = max(0.25, min(4.0, settings["turn_gain_per_cm"]))
     settings["turn_max_cm"] = max(TURN_MIN_CM, min(TURN_HARD_MAX_CM, settings["turn_max_cm"]))
@@ -1207,6 +1240,76 @@ def inline_instruction(decision_pct, n, settings, last_ack_instruction=None):
     return instruction, False, None
 
 
+GATE_CACHE_S = 30        # one answer serves the readings of the next 30 s
+GATE_BACKOFF_S = 300     # after a failure, don't ask again for 5 min
+_gate = {"answer": None, "at": 0.0, "failed_at": 0.0}
+
+
+def gate_openings(settings):
+    """The dryer gate's openings of the last 45 min from the Ignition bridge:
+    {"openings": [epoch s, ...], "from": epoch s, "age_s": how old the answer
+    is}, or {"error": why}. Asked through ariel_gate_request; waits up to
+    gate_wait_s for the bridge on Prosperos-island to answer. Kept
+    GATE_CACHE_S, and nothing is asked for GATE_BACKOFF_S after a failure, so
+    a bridge that is down costs one wait every 5 min, not one per reading."""
+    now = time.time()
+    if _gate["answer"] and now - _gate["at"] < GATE_CACHE_S:
+        return {**_gate["answer"], "age_s": round(now - _gate["at"])}
+    if now - _gate["failed_at"] < GATE_BACKOFF_S:
+        return {"error": "pause après échec"}
+    try:
+        rid = _query("select public.ariel_gate_request() as id")[0]["id"]
+        deadline = now + settings["gate_wait_s"]
+        while True:
+            time.sleep(0.5)
+            rows = _query("select status, result, error from public.ariel_gate_result(%s::uuid)", (str(rid),))
+            row = rows[0] if rows else {}
+            if row.get("status") == "done":
+                res = row.get("result") or {}
+                answer = {"openings": [t / 1000 for t in res.get("openings_ms") or []],
+                          "from": (res.get("from_ms") or 0) / 1000}
+                # The bridge's own clock: openings are measured against it, not Ariel's.
+                skew = now - (res.get("now_ms") or now * 1000) / 1000
+                answer["openings"] = [t + skew for t in answer["openings"]]
+                answer["from"] += skew
+                _gate.update(answer=answer, at=now)
+                return {**answer, "age_s": 0}
+            if row.get("status") == "failed":
+                raise RuntimeError(row.get("error") or "échec")
+            if time.time() > deadline:
+                raise TimeoutError(f"pas de réponse du pont Ignition en {settings['gate_wait_s']} s")
+    except Exception as e:
+        _gate["failed_at"] = now
+        print(f"[gate lookup failed] {type(e).__name__}: {e}")
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def gate_hold_reason(gate, settings, now=None):
+    """(reason, quiet_s): "arret" while the gate has been quiet from
+    gate_hold_after_s to gate_hold_max_s, "redemarrage" for
+    gate_restart_hold_s after the first opening that ends a gap of gate_stop_s
+    or more, else None. quiet_s: seconds since the last opening (None: none in
+    the window). No answer, or a gate quiet longer than gate_hold_max_s:
+    None, and the turn is shown as without this rule."""
+    if not gate or gate.get("error"):
+        return None, None
+    now = time.time() if now is None else now
+    opens = sorted(gate.get("openings") or [])
+    quiet = now - opens[-1] if opens else None
+    if quiet is None or quiet > settings["gate_hold_max_s"]:
+        return None, None if quiet is None else round(quiet)
+    if quiet >= settings["gate_hold_after_s"]:
+        return "arret", round(quiet)
+    # The opening that ended the last stop: the window's start bounds the gap
+    # before its first opening, so a stop longer than the window still counts.
+    prev = gate.get("from") or None
+    for t in opens:
+        if prev is not None and t - prev >= settings["gate_stop_s"] and now - t < settings["gate_restart_hold_s"]:
+            return "redemarrage", round(quiet)
+        prev = t
+    return None, round(quiet)
+
+
 def _inline_response(reading_id, decider, settings, recorded_id=None):
     """What the Pi needs to draw the screen. target is always None for now:
     the screen can show "Régler à X", but nothing yet knows what X should be.
@@ -1239,6 +1342,12 @@ def _inline_response(reading_id, decider, settings, recorded_id=None):
                    if decider.get("turn") is not None and decider.get("turn_unit") == "quarter" else None,
         "turn_basis": decider.get("turn_basis"),
         "settle_left_s": decider.get("settle_left_s") or 0,
+        # A turn held because the dryer gate says the line is running dry
+        # ("arret") or refilling ("redemarrage"), and how long it has been
+        # quiet (gate_hold_reason).
+        "gate_hold": decider.get("gate_hold"),
+        "gate_quiet_s": decider.get("gate_quiet_s"),
+        "gate_restart_hold_s": settings["gate_restart_hold_s"],
         # This reading on the lab scale, and the line that put it there (None
         # without a calibration: the screen then shows the band).
         "calibrated_pct": decider.get("calibrated_pct"),
@@ -1417,6 +1526,23 @@ def decide(data, paths):
     instruction, turn, turn_basis, limit_reason = inline_turn(instruction, decision_pct, settings, ctx)
     if limit_reason:
         alert, reason = True, limit_reason
+    decider["gate_hold"], decider["gate_quiet_s"] = None, None
+    if settings["gate_hold"] and instruction != "hold":
+        # Only asked when there is a turn to hold: the plant's server is read
+        # once per turn shown, not per photo.
+        gate = gate_openings(settings)
+        why, quiet = gate_hold_reason(gate, settings)
+        decider["measures"] = decider.get("measures") or {}
+        decider["measures"]["porte"] = {"silence_s": quiet, "regle": why, "instruction": instruction,
+                                        "ouvertures": len(gate.get("openings") or []),
+                                        "age_s": gate.get("age_s"), "erreur": gate.get("error")}
+        if why:
+            instruction, turn, turn_basis = "hold", None, None
+            # A streak or limit alert is about the turn, which is not made;
+            # a reading at alert_at still reaches AQ.
+            if reason != "threshold":
+                alert, reason = False, None
+            decider["gate_hold"], decider["gate_quiet_s"] = why, quiet
     decider["turn_unit"], decider["turn_basis"] = settings["turn_unit"], turn_basis
     decider["turn"] = turn
     # A spike that broke through the settle is acted on now: no countdown.

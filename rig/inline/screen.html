@@ -212,6 +212,9 @@ const INSTRUCTIONS = {
 // not look like the green "in range" hold. Same instruction: leave the handle.
 const WAITING = { title: 'CALCUL DE LA MOYENNE', bg: '#1e3a5f', border: '#60a5fa', fg: '#eff6ff' };
 const STALE = { title: 'PAS DE LECTURE RÉCENTE', bg: '#334155', border: '#64748b', fg: '#f8fafc' };
+// A turn held by the dryer gate (line running dry or refilling): not the green
+// "in range" hold either -- nothing about the setting is known.
+const GATE = { title: 'NE PAS RÉGLER', bg: '#334155', border: '#f59e0b', fg: '#f8fafc' };
 // Trial mode (Caliban's inline_settings.mode = 'shadow'): the reading is real
 // but not yet validated against tray samples and lab results, so nothing on
 // this screen may look like an instruction to act on.
@@ -362,9 +365,10 @@ function render() {
   const trial = !stale && s.mode === 'shadow';
   const read = INSTRUCTIONS[shown.instruction];
   const warming = r.decision_min && r.decision_n != null && r.decision_n < r.decision_min;
-  const waiting = shown.instruction === 'hold' && (warming || r.settle_left_s > 0);
+  const gated = shown.instruction === 'hold' && !!r.gate_hold;
+  const waiting = shown.instruction === 'hold' && !gated && (warming || r.settle_left_s > 0);
   const ins = idle ? { ...STALE, title: IDLE[idle].title } : stale ? STALE : trial ? TRIAL
-    : waiting ? WAITING : (read || STALE);
+    : gated ? GATE : waiting ? WAITING : (read || STALE);
   const actionable = !stale && !trial && (isIncrease(shown.instruction) || shown.instruction === 'decrease');
   const act = actionable && !s.ack;
   setLook(act ? 'act' : (stale || idle) ? 'idle' : 'calm', ins);
@@ -372,7 +376,7 @@ function render() {
   const card = $('card');
   card.style.background = ins.bg; card.style.borderColor = ins.border; card.style.color = ins.fg;
   $('arrow').textContent = act ? (ins.arrow || '') : '';
-  $('title').textContent = (!act && actionable ? '✓ ' : !act && shown.instruction === 'hold' && !waiting && !stale && !trial ? '✓ ' : '') + ins.title;
+  $('title').textContent = (!act && actionable ? '✓ ' : !act && shown.instruction === 'hold' && !waiting && !gated && !stale && !trial ? '✓ ' : '') + ins.title;
   // Caliban's labels carry their own % ("8-10%"); strip it and add one, so
   // a label without it still reads right.
   // Calibrated (Caliban inline_settings.calibration): the reading in
@@ -402,6 +406,14 @@ function render() {
         + "Ne rien régler d'après cet écran : suivre l'échantillonnage au plateau.";
   } else if (actionable && s.ack) {
     sub = 'Réglage confirmé — vérification des lectures suivantes';
+  } else if (shown.instruction === 'hold' && r.gate_hold) {
+    // Caliban decide.py gate_hold_reason: the dryer gate has stopped opening
+    // (the chute runs dry in a few minutes), or the line has just restarted
+    // and the destoner's bed is refilling. Either way the photos say nothing
+    // about the setting.
+    sub = r.gate_hold === 'redemarrage'
+      ? 'Redémarrage de la ligne : le destoner se remplit — ne pas tourner la poignée.'
+      : `Arrêt de ligne : la porte du séchoir ne s'ouvre plus depuis ${Math.max(1, Math.round((r.gate_quiet_s || 0) / 60))} min — ne pas tourner la poignée.`;
   } else if (shown.instruction === 'hold') {
     // After a turn the chute still carries product from before it for a few
     // minutes (Caliban settle_min); those photos are not counted.

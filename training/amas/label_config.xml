@@ -6,6 +6,7 @@
     <Label value="Incertain" background="#9a9a9a" hotkey="3"/>
     <Label value="Bicolore" background="#a020f0" hotkey="4"/>
     <Label value="Poussière" background="#00b3a4" hotkey="5"/>
+    <Label value="Plastique" background="#ff2d55" hotkey="6"/>
   </RectangleLabels>
   <Choices name="usable" toName="image" choice="single" showInline="true">
     <Choice value="Inutilisable"/>

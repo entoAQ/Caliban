@@ -45,10 +45,12 @@ def table(name, need=()):
     return {r["lot"]: r for r in json.loads(f.read_text(encoding="utf-8"))["lots"]}
 
 
-def score(t, lots):
-    m = [t[k]["estimate"] - t[k]["lab"] for k in lots]
+def score(t, lots, lab):
+    # Against one lab value per lot (the newer table's): a result that came
+    # in after the older table was made is None there.
+    m = [t[k]["estimate"] - lab[k] for k in lots]
     return {"miss": round(statistics.mean(map(abs, m)), 2), "bias": round(statistics.mean(m), 2),
-            "band": sum(band(t[k]["estimate"]) == band(t[k]["lab"]) for k in lots)}
+            "band": sum(band(t[k]["estimate"]) == band(lab[k]) for k in lots)}
 
 
 def main():
@@ -68,7 +70,8 @@ def main():
                   and new[k]["readings"] >= MIN_READINGS and old[k]["readings"] >= MIN_READINGS)
     if not lots:
         sys.exit("No lot is blind to both models with a lab result.")
-    s_new, s_old = score(new, lots), score(old, lots)
+    lab = {k: new[k]["lab"] for k in lots}
+    s_new, s_old = score(new, lots, lab), score(old, lots, lab)
     better = s_new["miss"] < s_old["miss"] and s_new["band"] >= s_old["band"]
 
     print(f"\n{len(lots)} lots blind to both, lab ME% against the probe window:")

@@ -11,8 +11,13 @@ and taken_at only. The lot, its lab ME% and
 the flow stay in amas_photos.json, so nothing on screen hints at how dirty
 the lot was.
 
+Only plastic-screen photos (add_plastic_photos.py / plastic_harvest.py)
+join the queue on their own. Since 2026-11-14 (Tim: the queue is filled case
+by case) any other new tile is imported only when its lot is named:
+
 Usage:
-    python sync_amas.py
+    python sync_amas.py                              # plastic only
+    python sync_amas.py 20261114-BB03 20261114-BB05  # plus these lots' tiles
 """
 
 import json
@@ -47,6 +52,26 @@ EXCLUDED_LOTS = {"20261018-BB04"}
 # never used to fit the scale or scored against the lab. Their boxes still
 # train the model -- a box is right or wrong whatever the lot's lab says.
 NO_FIT_LOTS = {"20261017-BB03"}
+# Over-stocked chute (Tim, 2026-11-09): above this product share
+# (pull_amas.product_share of the photo) the larvae lie in layers and MEO
+# under them cannot be seen, so no label teaches the model anything there.
+# The contact sheet that day: 0.54 and below still one layer with chute
+# between, 0.68 and up piled. Such photos are not pulled, and their
+# unlabelled tiles leave the queue (labelled ones stay). Plastic-check
+# tiles are kept: plastic on top is still visible.
+OVERSTOCKED = 0.6
+# Blurry photos (Tim, 2026-11-14): Ariel's lens worked loose from about
+# 11-10 18:00 local (crispness 0.60 -> 0.30 by 11-13) until Tim tightened it
+# at 11-13 16:58 local. Photos taken in between are too soft to box MEO on:
+# their unlabelled tiles leave the queue and are never imported (labelled ones
+# stay). Same "+00:00" text form as taken_at.
+BLURRY = ("2026-11-10T23:00:00+00:00", "2026-11-13T21:58:00+00:00")
+
+
+def blurry(taken_at):
+    return BLURRY[0] <= (taken_at or "") < BLURRY[1]
+
+
 PROJECT_TITLE = "Chute en ligne - MEO"
 
 INSTRUCTIONS = """<p>Each task is one tile, a sixth of a photo. Draw a box around every piece of <b>MEO</b> in the tile, and nothing else. A piece cut by the tile edge: box the part you can see.</p>
@@ -58,10 +83,16 @@ INSTRUCTIONS = """<p>Each task is one tile, a sixth of a photo. Draw a box aroun
 <li><b>Incertain</b> (3): you cannot tell MEO from larva (half hidden, blurred). Box it rather than guess.</li>
 <li><b>Bicolore</b> (4): a dark or two-tone larva or prepupa, whole or only partly visible (cut off by a larva falling across it, or by the tile edge). Not MEO: boxed, the visible part only, so the model learns that dark is not enough. A pre-filled MEO box on one: switch it to Bicolore rather than deleting it.</li>
 <li><b>Poussière</b> (5): fine frass dust built up on the chute -- a grainy brown layer that stays put from photo to photo (the streak along the top, the pile in the top-right corner since the box was rebuilt). Not MEO: box each patch, so the model learns that a dusty chute is not MEO. A pre-filled MEO box on dust: switch it to Poussière rather than deleting it. A real MEO piece lying on the dust still gets its own MEO box.</li>
+<li><b>Plastique</b> (6): any piece of plastic, white (the most common) or coloured. Not MEO. Spots the colour check found are pre-filled as Plastique: delete the box if it is a glint, a larva or bare chute.</li>
 <li>Pale larvae, chute and shadows: nothing. A tile with no MEO is submitted with no box.</li>
 </ol>
 <p>Zoom in: grey-brown on a grey chute is easy to miss. Go over the whole tile.</p>
 <p>Unusable tile (blurred, flash missed): tick <i>Inutilisable</i> and submit, rather than skip.</p>"""
+
+
+def overstocked(d):
+    """A tile (tiles.json entry) whose photo is too piled to label."""
+    return bool(d) and not d.get("plastic_boxes") and (d.get("product_share") or 0) > OVERSTOCKED
 
 
 def find_project():
@@ -70,6 +101,21 @@ def find_project():
         if p["title"] in (PROJECT_TITLE, "Chute en ligne - Amas"):   # its first name
             return p["id"]
     return None
+
+
+def plastic_boxes(d):
+    """A tile's colour-check plastic spots (tile_amas.py, from
+    screen_plastic.py) as Label Studio boxes labelled Plastique."""
+    w, h = d["width"], d["height"]
+    return [{"from_name": "box", "to_name": "image", "type": "rectanglelabels",
+             "original_width": w, "original_height": h, "image_rotation": 0, "score": 0.5,
+             "value": {"x": 100 * x / w, "y": 100 * y / h, "width": 100 * bw / w, "height": 100 * bh / h,
+                       "rotation": 0, "rectanglelabels": ["Plastique"]}}
+            for x, y, bw, bh in d.get("plastic_boxes") or []]
+
+
+def plastic_prediction(d):
+    return {"model_version": "screen_plastic", "score": 0.5, "result": plastic_boxes(d)}
 
 
 def to_tiles(photo, result):
@@ -108,6 +154,7 @@ def to_tiles(photo, result):
 
 
 def main():
+    wanted = {a for a in sys.argv[1:] if not a.startswith("-")}
     config = (HERE / "label_config.xml").read_text(encoding="utf-8")
     pid = find_project()
     if pid is None:
@@ -160,7 +207,8 @@ def main():
     # (export skips them). Their tile files stay on disk.
     def old_unlabelled(t):
         tile = t["data"].get("tile")
-        return (tile and (tile in early_tiles or (t["data"].get("taken_at") or "") < LOOK_CUT)
+        return (tile and (tile in early_tiles or (t["data"].get("taken_at") or "") < LOOK_CUT
+                          or overstocked(tiles_index.get(tile)) or blurry(t["data"].get("taken_at")))
                 and not (t.get("total_annotations") or t.get("draft_exists") or t.get("cancelled_annotations")))
     early = [t["id"] for t in tasks_all if old_unlabelled(t)]
     for i in range(0, len(early), 500):
@@ -168,17 +216,31 @@ def main():
            id="delete_tasks", project=pid)
     if early:
         have -= {t["data"]["tile"] for t in tasks_all if t["id"] in set(early)}
-        print(f"Removed {len(early)} unlabelled tiles of lots before {FIRST_LOT} or photos before the current look")
+        print(f"Removed {len(early)} unlabelled tiles of lots before {FIRST_LOT}, photos before the current look, "
+              f"over-stocked or blurry photos")
 
     index = json.loads((AMAS / "tiles" / "tiles.json").read_text(encoding="utf-8"))
+    # Tiles taken out of the queue on purpose (park_amas.py, Tim 2026-11-14:
+    # only a queue he will actually label) are not imported again.
+    parked_f = AMAS / "tiles" / "parked.json"
+    parked = set(json.loads(parked_f.read_text(encoding="utf-8"))) if parked_f.exists() else set()
     # Photos shuffled by name hash so labelling order mixes lots and flows;
     # a photo's tiles stay together, in reading order.
     order = sorted(index.values(), key=lambda d: (zlib.crc32(d["photo"].encode()), d["row"], d["col"]))
     new = [{"data": {"image": f"/data/local-files/?d=amas/tiles/{d['tile']}", "tile": d["tile"],
-                     "photo": d["photo"], "reading_id": d["reading_id"], "taken_at": d["taken_at"]}}
-           for d in order if d["tile"] not in have and (AMAS / "tiles" / d["tile"]).exists()
+                     "photo": d["photo"], "reading_id": d["reading_id"], "taken_at": d["taken_at"],
+                     **({"plastic_check": True} if "plastic_boxes" in d else {})},
+            **({"predictions": [plastic_prediction(d)]} if d.get("plastic_boxes") else {})}
+           for d in order if d["tile"] not in have and d["tile"] not in parked
+           and ("plastic_screen" in d or d["lot_number"] in wanted) and (AMAS / "tiles" / d["tile"]).exists()
            and (d["lot_number"] >= FIRST_LOT or d.get("training_only"))
-           and (d.get("taken_at") or "") >= LOOK_CUT]
+           and (d.get("taken_at") or "") >= LOOK_CUT and not overstocked(d) and not blurry(d.get("taken_at"))
+           # add_plastic_photos.py: only the tiles with a colour-check spot
+           and not (d.get("spot_tiles_only") and not d.get("plastic_boxes"))]
+    held = sorted({d["lot_number"] for d in index.values() if d["tile"] in parked and d["lot_number"] in wanted})
+    if held:
+        print(f"Parked tiles of {', '.join(held)} stay out: python park_amas.py --unpark {' '.join(held)} "
+              "brings them back with their pre-filled boxes")
     for task in new:
         if task["data"]["tile"] in carried:
             task["annotations"] = [{"result": carried[task["data"]["tile"]]}]

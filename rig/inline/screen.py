@@ -196,6 +196,10 @@ def shown_reading(state, by_reading, last_ack):
     latest = state.get("reading") or {}
     if _actionable(latest.get("instruction")):
         return latest
+    # The dryer gate says the line is running dry or refilling: an earlier
+    # turn nobody made yet is withdrawn, as the new one is (decide.py gate_hold).
+    if latest.get("gate_hold"):
+        return latest
     pending = state.get("pending") or {}
     if not pending.get("id") or pending["id"] in by_reading:
         return latest

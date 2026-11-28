@@ -1,6 +1,7 @@
 # One click to label MEO: starts Label Studio (training\labelstudio\start.ps1)
-# in its own window, waits for it, cuts any new photos into tiles, brings the MEO project up to date
-# (sync_amas.py) and opens it in the browser, already labelling.
+# in its own window, waits for it, cuts any new photos into tiles, adds new plastic-screen tiles to the
+# MEO project (sync_amas.py: other lots only when named, `python sync_amas.py <lot>`) and opens it in
+# the browser, already labelling.
 #
 # Close the Label Studio window to stop it. Labels are saved as you submit.
 #
@@ -24,6 +25,10 @@ if (-not (Up)) {
 
 python (Join-Path $here "tile_amas.py")
 python (Join-Path $here "sync_amas.py")
+# Plastic found by plastic_harvest.py while Label Studio was closed: pre-fill
+# it and put it at the front of the queue.
+$pending = python -c "import sys; sys.path.insert(0, r'$here'); from sync_amas import AMAS; print((AMAS / 'plastic_pending').exists())"
+if ($pending -eq "True") { python (Join-Path $here "plastic_harvest.py") --queue-only }
 # Straight into "Label All Tasks" on the MEO project: each Submit (Ctrl+Enter)
 # opens the next tile nobody has labelled, so there is no list to go back to.
 $proj = python -c "import sys; sys.path.insert(0, r'$here'); from sync_amas import find_project; print(find_project() or '')"
