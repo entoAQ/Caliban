@@ -96,7 +96,7 @@ READING_COLUMNS = {"estimate_pct", "mesures"}
 
 def recent_readings(column, prompt_version, start, limit):
     assert column in READING_COLUMNS
-    return _query(f"""select {column} from public.vision_band_estimates
+    return _query(f"""select {column}, created_at from public.vision_band_estimates
                       where source = 'inline' and prompt_version = %s
                         and operator_instruction is not null and excluded_reason is null
                         and created_at >= %s
@@ -175,6 +175,22 @@ INLINE_DEFAULTS = {
     # The next instruction then comes from the decision_min_readings photos
     # after that -- about ten minutes after the turn. 0 = judge from the turn on.
     "settle_min": 0,
+    # During settle_min, a spike is not left waiting: when the photos since
+    # the confirmation (at least decision_min_readings of them) are at or
+    # above alert_at even without their most influential photo, the screen
+    # asks for AUGMENTER straight away. 2026-11-28: a 5-minute settle after a
+    # DIMINUER hid readings of 19-37%; the AUGMENTER major came 7 min after
+    # the readings passed 10%, where this would have had it in under 3.
+    "settle_break": False,
+    # The window starts over after a gap of more than window_gap_s between
+    # photos (the line stopped or ran too thin to read): photos from before a
+    # stop describe product that is gone. 0 = never.
+    "window_gap_s": 0,
+    # No DIMINUER from a window whose median product coverage per photo is
+    # below decrease_min_cover: a line running empty reads low. 2026-11-13..28,
+    # DIMINUER from thin or gappy windows went the wrong way twice as often
+    # (8% vs 4%), and all ten worst did. 0 = no check.
+    "decrease_min_cover": 0.0,
     # Turns sized from what the last one did (inline_turn). Off: the screen's
     # fixed 2 cm / 4 cm. On: a first AUGMENTER keeps those; another one right
     # after a confirmed turn is (ME% - target) / (ME% moved per cm by that
@@ -594,7 +610,8 @@ def inline_settings():
                     "decision_readings", "decision_min_readings", "decision_max_age_min",
                     "decision_window_min", "group_size", "group_spacing_s", "group_max",
                     "settle_min", "turn_max_cm", "turn_run_max_cm", "decrease_pause_min",
-                    "decrease_max_in_row", "turn_max_qt", "turn_run_max_qt", "interval_s"):
+                    "decrease_max_in_row", "turn_max_qt", "turn_run_max_qt", "interval_s",
+                    "window_gap_s"):
             try:
                 settings[key] = int(overrides[key])
             except (KeyError, TypeError, ValueError):
@@ -604,13 +621,14 @@ def inline_settings():
         # so the tray's limits -- and the clamps operator_settings puts on
         # them -- do not carry over. Only their order is enforced, below.
         for key in ("increase_at", "increase_medium_at", "decrease_below", "alert_at", "group_target_cover",
+                    "decrease_min_cover",
                     "yolo_scale", "turn_gain_per_cm", "turn_gain_per_quarter"):
             try:
                 settings[key] = float(overrides[key])
             except (KeyError, TypeError, ValueError):
                 pass
         for key in ("offline_alert", "teams", "ai_fallback", "adaptive_turns", "dust_mask", "decision_drop_one",
-                    "interval_always",
+                    "interval_always", "settle_break",
                     "exclude_strip", "read_south"):
             if isinstance(overrides.get(key), bool):
                 settings[key] = overrides[key]
@@ -644,6 +662,8 @@ def inline_settings():
     settings["decision_min_readings"] = max(1, min(cap, settings["decision_min_readings"]))
     settings["decision_max_age_min"] = max(5, min(240, settings["decision_max_age_min"]))
     settings["settle_min"] = max(0, min(30, settings["settle_min"]))
+    settings["window_gap_s"] = max(0, min(3600, settings["window_gap_s"]))
+    settings["decrease_min_cover"] = max(0.0, min(1.0, settings["decrease_min_cover"]))
     settings["turn_gain_per_cm"] = max(0.25, min(4.0, settings["turn_gain_per_cm"]))
     settings["turn_max_cm"] = max(TURN_MIN_CM, min(TURN_HARD_MAX_CM, settings["turn_max_cm"]))
     settings["turn_run_max_cm"] = max(settings["turn_max_cm"], min(40, settings["turn_run_max_cm"]))
@@ -841,41 +861,68 @@ def settling_s(since_ack_s, settings, turned):
     return max(0, int(settings["settle_min"] * 60 - since_ack_s))
 
 
-def inline_window_decision(yolo, prompt_version, settings, since_ack_s=None, turned=False):
-    """(decision_pct, n) for the detector: this reading and every one from the
-    same model in the last decision_window_min minutes (none from before the
-    operator's last confirmation, as in inline_decision), pooled as one sample
-    -- yolo_scale x 100 x sum(MEO px) / sum(product px). n is the number of
-    readings pooled. A lookup failure falls back to this reading alone.
+def inline_window_decision(yolo, prompt_version, settings, since_ack_s=None, turned=False, cover=None):
+    """(decision_pct, n, pooled_pct, note) for the detector: this reading and
+    every one from the same model in the last decision_window_min minutes
+    (none from before the operator's last confirmation, as in
+    inline_decision), pooled as one sample -- yolo_scale x 100 x sum(MEO px)
+    / sum(product px). n is the number of readings pooled. A lookup failure
+    falls back to this reading alone.
     turned: that confirmation was a turn of the handle; for its first
-    settle_min minutes there is no decision yet ((None, 0): still settling),
-    and after them only the readings from then on count.
+    settle_min minutes there is no decision yet ((None, 0, None, None): still
+    settling) -- unless settle_break and the photos since the confirmation
+    are already at alert_at (note "settle_break") -- and after them only the
+    readings from then on count.
+    window_gap_s: the window starts at the last gap between photos longer
+    than that. cover: this reading's product coverage per photo;
+    decrease_min_cover holds a DIMINUER from a window whose median coverage
+    is below it (note "thin": the decision is put at decrease_below).
     With decision_drop_one, a pooled value outside the no-change band is
     replaced by the window without its most influential photo
-    (window_drop_one). Returns (decision_pct, n, pooled_pct): the last is
-    the plain pooled value, the same as decision_pct without the rule."""
+    (window_drop_one). pooled_pct is the plain pooled value, the same as
+    decision_pct without these rules."""
+    now = datetime.datetime.now(datetime.timezone.utc)
     photos = [(float(yolo["meo_px"]), float(yolo["product_px"]))]
+    covers = [cover]
     horizon = settings["decision_window_min"] * 60
     if since_ack_s is not None:
         horizon = min(horizon, max(0, since_ack_s))
-    if settling_s(since_ack_s, settings, turned):
-        return None, 0, None
-    if turned and since_ack_s is not None:
+    settling = bool(settling_s(since_ack_s, settings, turned))
+    if settling and not settings["settle_break"]:
+        return None, 0, None, None
+    if turned and since_ack_s is not None and not settling:
         horizon = min(horizon, max(0, since_ack_s - settings["settle_min"] * 60))
     if horizon > 0:
-        start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=horizon)
+        start = now - datetime.timedelta(seconds=horizon)
         try:
             rows = recent_readings("mesures", prompt_version, start, 200)
+            last = now
             for r in rows:
-                y = (r.get("mesures") or {}).get("yolo") or {}
+                at = r.get("created_at")
+                if (settings["window_gap_s"] and at is not None
+                        and (last - at).total_seconds() > settings["window_gap_s"]):
+                    break
+                last = at or last
+                mes = r.get("mesures") or {}
+                y = mes.get("yolo") or {}
                 if y.get("product_px"):
                     photos.append((float(y.get("meo_px") or 0), float(y["product_px"])))
+                    known = [c for c in (mes.get("couverture") or []) if isinstance(c, (int, float))]
+                    covers.append(sum(known) / len(known) if known else None)
         except Exception as e:
             print(f"[inline window lookup failed] {type(e).__name__}: {e}")
     pooled = pooled_pct(photos, settings)
-    if settings["decision_drop_one"]:
-        return window_drop_one(photos, pooled, settings), len(photos), pooled
-    return pooled, len(photos), pooled
+    decision = window_drop_one(photos, pooled, settings) if settings["decision_drop_one"] else pooled
+    if settling:
+        # settle_break: only a spike at alert_at decides before settle_min.
+        if len(photos) >= settings["decision_min_readings"] and decision >= settings["alert_at"]:
+            return decision, len(photos), pooled, "settle_break"
+        return None, 0, None, None
+    known = [c for c in covers if c is not None]
+    if (settings["decrease_min_cover"] and decision < settings["decrease_below"] and known
+            and statistics.median(known) < settings["decrease_min_cover"]):
+        return settings["decrease_below"], len(photos), pooled, "thin"
+    return decision, len(photos), pooled, None
 
 
 def pooled_pct(photos, settings):
@@ -1348,12 +1395,17 @@ def decide(data, paths):
     turned = (ctx["last_choice"] in (None, "adjusted", "set")
               and bool(ctx["last_instruction"]))
     if settings["decision_window_min"]:
-        decision_pct, decision_n, pooled = inline_window_decision(
-            decider["measures"]["yolo"], decider.get("prompt_version"), settings, since_ack, turned)
-        if pooled != decision_pct:
-            # One photo would have decided otherwise (decision_drop_one):
-            # what the window said with it, for replaying the rule later.
+        known = [c for c in covers if c is not None]
+        decision_pct, decision_n, pooled, note = inline_window_decision(
+            decider["measures"]["yolo"], decider.get("prompt_version"), settings, since_ack, turned,
+            cover=sum(known) / len(known) if known else None)
+        if pooled != decision_pct or note:
+            # One photo, thin flow or a spike during the settle decided
+            # otherwise than the plain window: what the window said, and why,
+            # for replaying the rule later.
             decider["measures"]["fenetre"] = {"pooled_pct": pooled, "decision_pct": decision_pct}
+            if note:
+                decider["measures"]["fenetre"]["regle"] = note
     else:
         decision_pct, decision_n = inline_decision(
             decider.get("estimate_pct"), decider.get("prompt_version"), dec_settings, since_ack)
@@ -1367,7 +1419,8 @@ def decide(data, paths):
         alert, reason = True, limit_reason
     decider["turn_unit"], decider["turn_basis"] = settings["turn_unit"], turn_basis
     decider["turn"] = turn
-    decider["settle_left_s"] = settling_s(since_ack, settings, turned)
+    # A spike that broke through the settle is acted on now: no countdown.
+    decider["settle_left_s"] = 0 if instruction != "hold" else settling_s(since_ack, settings, turned)
     decider["instruction"], decider["instruction_alert"], decider["alert_reason"] = instruction, alert, reason
     decider["photo_mean"], decider["photo_std"] = photo_mean, photo_std
 
