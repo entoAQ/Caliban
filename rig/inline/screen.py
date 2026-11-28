@@ -204,7 +204,24 @@ def shown_reading(state, by_reading, last_ack):
         return latest
     if last_ack and (_age_s(last_ack.get("at")) or 0) <= age:
         return latest
+    if pending.get("instruction") == "decrease" and _decrease_overtaken(latest, state.get("thresholds") or {}):
+        return latest
     return pending
+
+
+def _decrease_overtaken(latest, thresholds):
+    """True when a later decision says the DIMINUER no longer holds: back at
+    decrease_below over a full window, or at increase_at over any two photos.
+    A DIMINUER has no measurable effect on ME% (2026-11-07, 11-28), so unlike
+    an AUGMENTER nothing is lost by dropping it -- and on 2026-11-28 one was
+    confirmed 4.5 min late, with the stream already at 6-9% and rising to 25%."""
+    pct, n, need = latest.get("decision_pct"), latest.get("decision_n") or 0, latest.get("decision_min") or 1
+    low, high = thresholds.get("decrease_below"), thresholds.get("increase_at")
+    if not isinstance(pct, (int, float)):
+        return False
+    if isinstance(high, (int, float)) and pct >= high and n >= 2:
+        return True
+    return isinstance(low, (int, float)) and pct >= low and n >= need
 
 
 def append_ack(ack):
