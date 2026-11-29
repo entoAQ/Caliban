@@ -294,20 +294,22 @@ INLINE_DEFAULTS = {
     "gate_stop_s": 600,
     "gate_restart_hold_s": 360,
     "gate_wait_s": 5,
-    # No photo (no flash) while the gate has been quiet gate_hold_after_s or
-    # more, however long (Tim, 2026-11-29: no gate, no product -- 11-16 ran
-    # rework with the dryer off, and weekly shutdowns are skipped too), and
-    # none until gate_resume_s after it opens again (the product reaches the
-    # chute ~3 min after the gate's first opening, p25 2.4). Replaces the
-    # motion check; with no answer from the bridge, the motion check decides
-    # as before. Rework with the dryer off gets no readings: switch this off
-    # for it.
+    # Photos run on until the first one with too little product; then the
+    # gate is asked, and with no opening for gate_hold_after_s, no photo (no
+    # flash) for as long as it stays quiet (Tim, 2026-11-29: no gate, no
+    # product -- 11-16 ran rework with the dryer off, and weekly shutdowns are
+    # skipped too), and none until gate_resume_s after it opens again (the
+    # product reaches the chute ~3 min after the gate's first opening,
+    # p25 2.4). A backstop every 10 min pauses a gate quiet past
+    # gate_hold_max_s with product still in view (left lying on a stopped
+    # line). Replaces the motion check; with no answer from the bridge, the
+    # motion check decides as before (loop.py gate_says). Rework with the
+    # dryer off gets no readings: switch this off for it.
     # 11-08..11-22: photos at 4-30 min quiet were 15% of all (~330 flashes a
     # day) and saw 10% of the product, at ME% 4.6 against 4.3: a lot's ME%
     # moves ~0.03 without them. Costs plant-server reads: one every
-    # gate_poll_s while paused (3 x gate_poll_s once past gate_hold_max_s),
-    # one each time the last known opening is gate_hold_after_s old while
-    # running (~every 3-4 min).
+    # gate_poll_s while paused (3 x gate_poll_s once past gate_hold_max_s);
+    # while running, one per empty photo and one every 10 min.
     "gate_pause": False,
     "gate_resume_s": 150,
     "gate_poll_s": 60,

@@ -622,24 +622,39 @@ def keep_flash_awake(state, cam_settings):
         log(f"keep-alive failed: {type(e).__name__}: {e}")
 
 
-def gate_says(state, cam_settings, now=None):
+# While running, the gate is asked at the first photo with too little product
+# (gate_says(empty=True)) and, as a backstop, this often: a stop that leaves
+# product lying in view (11-22: a flat ~55k px for hours) never shows an
+# empty photo, and there is no motion check any more to catch it. The
+# backstop pauses only past gate_hold_max_s of quiet (see gate_says).
+GATE_BACKSTOP_S = 600
+# After the bridge fails to answer, the motion check decides this long.
+GATE_ERROR_S = 300
+
+
+def gate_says(state, cam_settings, now=None, empty=False):
     """What the dryer gate says about photographing now (decide.py
     "gate_pause", sent in every answer): (paused, wait_s).
 
-    paused True: no photo -- the gate has been quiet gate_hold_after_s or
-    more, however long (Tim, 2026-11-29: no gate, no product; 11-16 was
-    rework with the dryer off), or reopened less than gate_resume_s ago (the
-    product reaches the chute ~3 min after the opening). The flash is kept
-    awake (keepalive_s, unchanged) and the next look is in wait_s. paused
-    False: the gate is feeding the line; take the photo without the motion
-    check. None: off, or no answer from the bridge: the motion check decides,
-    as before, so a bridge that is down never blinds the rig.
+    Tim, 2026-11-29: photos run on until the first one with too little
+    product (empty=True); only then is the gate asked, and with no opening
+    for gate_hold_after_s the readings pause -- so the whole tail is read,
+    however long it is full (on the new destoner it was still full 4-6 min
+    after the last opening, 11-28 evening).
 
-    The plant's server is read only when the answer could have changed: while
-    paused every gate_poll_s, every 3 x gate_poll_s once the pause is past
-    gate_hold_max_s (a weekly shutdown: ~480 reads a day, not 1,440); while
-    running once the last known opening is gate_hold_after_s old (normally a
-    newer one is there, ~every 3-4 min)."""
+    paused True: no photo -- paused as above, for as long as the gate stays
+    quiet (no gate, no product; 11-16 was rework with the dryer off), or
+    reopened less than gate_resume_s ago (the product reaches the chute
+    ~3 min after the opening). The flash is kept awake (keepalive_s,
+    unchanged) and the next look is in wait_s. paused False: photograph,
+    without the motion check. None: off, or no answer from the bridge in the
+    last GATE_ERROR_S: the motion check decides, as before, so a bridge that
+    is down never blinds the rig.
+
+    The plant's server is read: while running, at an empty photo and every
+    GATE_BACKSTOP_S (~144 a day); while paused every gate_poll_s, every
+    3 x gate_poll_s once the gate has been quiet past gate_hold_max_s (a
+    weekly shutdown: ~480 a day, not 1,440)."""
     p = state.get("gate_pause")
     if not p or FAKE_PHOTO:
         return None, None
@@ -657,7 +672,11 @@ def gate_says(state, cam_settings, now=None):
         long_pause = quiet is not None and quiet > p["gate_hold_max_s"]
         due = now - asked >= p["gate_poll_s"] * (3 if long_pause else 1)
     else:
-        due = quiet is None or (quiet >= p["gate_hold_after_s"] and now - asked >= p["gate_poll_s"] / 2)
+        if now < (g.get("error_until") or 0):
+            return None, None
+        due = empty or now - asked >= GATE_BACKSTOP_S
+        if not due:
+            return False, None
     if due and g.get("paused"):
         # No readings while paused, so no answers to carry the settings: read
         # them (Supabase, not the plant's server), or switching the pause
@@ -674,18 +693,25 @@ def gate_says(state, cam_settings, now=None):
         g["asked_at"] = now
         if ans.get("error"):
             g["error"] = ans["error"]
+            g["error_until"] = now + GATE_ERROR_S
             return end_pause(state, g, "no answer from the gate")
         g.pop("error", None)
+        g.pop("error_until", None)
         opens = ans.get("openings") or []
         last = max(opens) if opens else min(ans.get("from") or now, last or now)
         g["last_open"] = last
         quiet = now - last
     if quiet is None:
         return None, None
-    if quiet >= p["gate_hold_after_s"]:
+    # An empty photo pauses at gate_hold_after_s; the backstop, with product
+    # still in view, only once the gate has been quiet gate_hold_max_s -- the
+    # tail is read as long as it carries product, however long that is.
+    pause_at = p["gate_hold_after_s"] if (empty or g.get("paused")) else p["gate_hold_max_s"]
+    if quiet >= pause_at:
         if not g.get("paused"):
             g.update(paused=True, since=now)
-            log(f"gate quiet {quiet / 60:.0f} min: no photos until it opens again")
+            log(f"gate quiet {quiet / 60:.0f} min" + (" at an empty photo" if empty else "")
+                + ": no photos until it opens again")
             line = state.setdefault("line", {})
             line.update(running=False, since=iso(now_utc()), by="gate")
         # Looked at every gate_poll_s even when the server is read less often,
@@ -700,6 +726,18 @@ def gate_says(state, cam_settings, now=None):
             return True, max(5, g["resume_at"] - now)
         resumed(state, g)
     return False, None
+
+
+def empty_photo_wait(state, cam_settings):
+    """Seconds to the next look after a photo with too little product: the
+    gate is asked now (gate_says), and with no opening for
+    gate_hold_after_s the readings pause; otherwise look again in
+    IDLE_RECHECK_S, as before."""
+    paused, wait_s = gate_says(state, cam_settings, empty=True)
+    if paused:
+        idle_wait_now[0] = True
+        return int(wait_s)
+    return IDLE_RECHECK_S
 
 
 def resumed(state, g):
@@ -820,14 +858,14 @@ def take_reading(state):
             line.update(product=False, coverage=cov)
             if not record_all:
                 log(f"{reading_id}: product share {prod:.3f} -- not analysed")
-                return IDLE_RECHECK_S
+                return empty_photo_wait(state, cam_settings)
             log(f"{reading_id}: product share {prod:.3f} -- recorded, no instruction")
             thin = True
     elif cov is not None and cov < cam_settings["min_coverage"]:
         line.update(product=False, coverage=cov)
         if not record_all:
             log(f"{reading_id}: product covers {cov:.0%} of the view -- not analysed")
-            return IDLE_RECHECK_S
+            return empty_photo_wait(state, cam_settings)
         log(f"{reading_id}: product covers {cov:.0%} -- recorded, no instruction")
         thin = True
     if not thin:
