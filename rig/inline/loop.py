@@ -574,6 +574,160 @@ def mirror_state(state):
 # While the line is stopped or the chute empty, look again this often. The
 # motion check costs no flash and no Azure call, so it can be frequent.
 IDLE_RECHECK_S = 60
+# Set by take_reading when the dryer gate paused it (gate_says): that wait,
+# like IDLE_RECHECK_S, is not a photo slot, so the next one is off the grid.
+idle_wait_now = [False]
+
+
+def keep_flash_awake(state, cam_settings):
+    """During a stop: a keep-alive photo every keepalive_s.
+
+    The TT520III falls into a sleep only its button wakes after ~10 min with
+    no trigger; a stop must not leave it there for the restart. A photo
+    rather than a bare trigger: over the stopped (usually empty) chute it is
+    the cleanest measure of the batteries, and it catches a flash that has
+    gone to sleep anyway -- before the line restarts."""
+    last = state.get("last_flash_at")
+    if last and (now_utc() - datetime.fromisoformat(last)).total_seconds() < cam_settings["keepalive_s"]:
+        return
+    try:
+        try:
+            with watchdog():
+                m = flashcam.capture(os.path.join(CAPTURE_DIR, "KEEPALIVE.jpg"),
+                                     dict(cam_settings, attempts=2), log=log)
+        except (flashcam.FlashNotFired, flashcam.FlashTiming) as e:
+            count_flash(state, 2, None, keepalive=True, lit=isinstance(e, flashcam.FlashTiming),
+                        missed=getattr(e, "missed", None))
+            raise
+        count_flash(state, m.get("attempts", 1), m, keepalive=True)
+        state["last_flash_at"] = iso(now_utc())
+        log(f"keep-alive flash (flash level {m.get('flash_level')})")
+        judge_flash(state, m.get("flash_level"))
+        if state.get("health", {}).get("flash") == "fail":
+            set_health(state, flash="ok")
+    except flashcam.FlashTiming:
+        # The flash fired, and waking it is all a keep-alive is for. Over an
+        # empty chute the light falls unevenly (darker at the top,
+        # 2026-10-19), which fails the even-frame check meant for readings;
+        # on time, that is not a failure here.
+        state["last_flash_at"] = iso(now_utc())
+        log("keep-alive flash (fired; frame uneven over the empty chute)")
+        if state.get("health", {}).get("flash") == "fail":
+            set_health(state, flash="ok")
+    except flashcam.FlashNotFired:
+        log("keep-alive: the flash did not fire")
+        set_health(state, flash="fail",
+                   message="Le flash ne se déclenche pas — vérifier qu'il est allumé (appuyer sur un bouton) et ses piles")
+    except Exception as e:
+        log(f"keep-alive failed: {type(e).__name__}: {e}")
+
+
+def gate_says(state, cam_settings, now=None):
+    """What the dryer gate says about photographing now (decide.py
+    "gate_pause", sent in every answer): (paused, wait_s).
+
+    paused True: no photo -- the gate has been quiet gate_hold_after_s or
+    more, however long (Tim, 2026-11-29: no gate, no product; 11-16 was
+    rework with the dryer off), or reopened less than gate_resume_s ago (the
+    product reaches the chute ~3 min after the opening). The flash is kept
+    awake (keepalive_s, unchanged) and the next look is in wait_s. paused
+    False: the gate is feeding the line; take the photo without the motion
+    check. None: off, or no answer from the bridge: the motion check decides,
+    as before, so a bridge that is down never blinds the rig.
+
+    The plant's server is read only when the answer could have changed: while
+    paused every gate_poll_s, every 3 x gate_poll_s once the pause is past
+    gate_hold_max_s (a weekly shutdown: ~480 reads a day, not 1,440); while
+    running once the last known opening is gate_hold_after_s old (normally a
+    newer one is there, ~every 3-4 min)."""
+    p = state.get("gate_pause")
+    if not p or FAKE_PHOTO:
+        return None, None
+    now = time.time() if now is None else now
+    g = state.setdefault("gate", {})
+    last = g.get("last_open")
+    quiet = now - last if last else None
+    if g.get("resume_at"):
+        if now < g["resume_at"]:
+            return True, max(5, min(p["gate_poll_s"], g["resume_at"] - now))
+        resumed(state, g)
+        return False, None
+    asked = g.get("asked_at") or 0
+    if g.get("paused"):
+        long_pause = quiet is not None and quiet > p["gate_hold_max_s"]
+        due = now - asked >= p["gate_poll_s"] * (3 if long_pause else 1)
+    else:
+        due = quiet is None or (quiet >= p["gate_hold_after_s"] and now - asked >= p["gate_poll_s"] / 2)
+    if due and g.get("paused"):
+        # No readings while paused, so no answers to carry the settings: read
+        # them (Supabase, not the plant's server), or switching the pause
+        # off -- for rework with the dryer off -- would never land.
+        try:
+            p = decide.gate_pause_settings()
+        except Exception as e:
+            log(f"gate pause: settings not read ({type(e).__name__}: {e})")
+        state["gate_pause"] = p
+        if not p:
+            return end_pause(state, g, "switched off")
+    if due:
+        ans = decide.gate_openings(p, max_age_s=0)
+        g["asked_at"] = now
+        if ans.get("error"):
+            g["error"] = ans["error"]
+            return end_pause(state, g, "no answer from the gate")
+        g.pop("error", None)
+        opens = ans.get("openings") or []
+        last = max(opens) if opens else min(ans.get("from") or now, last or now)
+        g["last_open"] = last
+        quiet = now - last
+    if quiet is None:
+        return None, None
+    if quiet >= p["gate_hold_after_s"]:
+        if not g.get("paused"):
+            g.update(paused=True, since=now)
+            log(f"gate quiet {quiet / 60:.0f} min: no photos until it opens again")
+            line = state.setdefault("line", {})
+            line.update(running=False, since=iso(now_utc()), by="gate")
+        # Looked at every gate_poll_s even when the server is read less often,
+        # so the keep-alive is never late (the flash sleeps after ~10 min).
+        keep_flash_awake(state, cam_settings)
+        return True, p["gate_poll_s"]
+    if g.get("paused"):
+        # Opened again: photos from gate_resume_s after that opening.
+        g.update(paused=False, resume_at=last + p["gate_resume_s"])
+        log(f"gate opened again: photos from {p['gate_resume_s']} s after the opening")
+        if now < g["resume_at"]:
+            return True, max(5, g["resume_at"] - now)
+        resumed(state, g)
+    return False, None
+
+
+def resumed(state, g):
+    """The pause is over: the line counts as running again, and a pause of
+    LINE_STOP_RESET_S or more ends any run of DIMINUER, as a stop seen by the
+    motion check does (line_running)."""
+    since = g.get("since")
+    g.pop("resume_at", None)
+    g.pop("since", None)
+    line = state.setdefault("line", {})
+    line.update(running=True, since=None, by=None)
+    if since and time.time() - since >= LINE_STOP_RESET_S:
+        line["stop_reset_at"] = iso(now_utc())
+        log(f"gate pause of {(time.time() - since) / 60:.0f} min: DIMINUER count reset")
+    log("gate: photos again")
+
+
+def end_pause(state, g, why):
+    """Back to the motion check (no answer, or the gate quiet too long)."""
+    if g.get("paused") or g.get("resume_at"):
+        log(f"gate pause ended: {why}; the motion check decides")
+        g.update(paused=False)
+        g.pop("resume_at", None)
+        g.pop("since", None)
+        line = state.setdefault("line", {})
+        if line.get("by") == "gate":
+            line.update(running=None, since=None, by=None)
+    return None, None
 
 
 def line_running(state, cam_settings):
@@ -595,43 +749,7 @@ def line_running(state, cam_settings):
             line["since"] = iso(now_utc())
             log(f"line stopped (motion {m['score']}, light {m['brightness']})")
         line.update(running=False, motion=m["score"])
-        # The TT520III falls into a sleep only its button wakes after ~10 min
-        # with no trigger; a stop must not leave it there for the restart.
-        # A photo rather than a bare trigger: over the stopped (usually empty)
-        # chute it is the cleanest measure of the batteries, and it catches a
-        # flash that has gone to sleep anyway -- before the line restarts.
-        last = state.get("last_flash_at")
-        if not last or (now_utc() - datetime.fromisoformat(last)).total_seconds() >= cam_settings["keepalive_s"]:
-            try:
-                try:
-                    with watchdog():
-                        m = flashcam.capture(os.path.join(CAPTURE_DIR, "KEEPALIVE.jpg"),
-                                             dict(cam_settings, attempts=2), log=log)
-                except (flashcam.FlashNotFired, flashcam.FlashTiming) as e:
-                    count_flash(state, 2, None, keepalive=True, lit=isinstance(e, flashcam.FlashTiming),
-                                missed=getattr(e, "missed", None))
-                    raise
-                count_flash(state, m.get("attempts", 1), m, keepalive=True)
-                state["last_flash_at"] = iso(now_utc())
-                log(f"keep-alive flash (flash level {m.get('flash_level')})")
-                judge_flash(state, m.get("flash_level"))
-                if state.get("health", {}).get("flash") == "fail":
-                    set_health(state, flash="ok")
-            except flashcam.FlashTiming:
-                # The flash fired, and waking it is all a keep-alive is for.
-                # Over an empty chute the light falls unevenly (darker at the
-                # top, 2026-10-19), which fails the even-frame check meant for
-                # readings; on time, that is not a failure here.
-                state["last_flash_at"] = iso(now_utc())
-                log("keep-alive flash (fired; frame uneven over the empty chute)")
-                if state.get("health", {}).get("flash") == "fail":
-                    set_health(state, flash="ok")
-            except flashcam.FlashNotFired:
-                log("keep-alive: the flash did not fire")
-                set_health(state, flash="fail",
-                           message="Le flash ne se déclenche pas — vérifier qu'il est allumé (appuyer sur un bouton) et ses piles")
-            except Exception as e:
-                log(f"keep-alive failed: {type(e).__name__}: {e}")
+        keep_flash_awake(state, cam_settings)
     else:
         if line.get("running") is False:
             log(f"line running again (motion {m['score']})")
@@ -658,7 +776,13 @@ def take_reading(state):
     # reading is cheaper than a missed one. With record_all the photo is
     # taken anyway and recorded without an instruction (flashcam DEFAULTS).
     record_all = bool(cam_settings.get("record_all"))
-    stopped = line_running(state, cam_settings) is False
+    # The dryer gate first (decide.py "gate_pause"): quiet, no photo and no
+    # flash; feeding, no motion check. Unknown: the motion check, as before.
+    paused, wait_s = gate_says(state, cam_settings)
+    idle_wait_now[0] = bool(paused)
+    if paused and not record_all:
+        return int(wait_s)
+    stopped = paused is True or (paused is None and line_running(state, cam_settings) is False)
     if stopped and not record_all:
         return IDLE_RECHECK_S
     idle_wait = interval if record_all else IDLE_RECHECK_S
@@ -853,6 +977,12 @@ def take_reading(state):
     state["group_spacing_s"] = int(reply.get("group_spacing_s") or 12)
     state["group_max"] = int(reply.get("group_max") or 0)
     state["group_target_cover"] = float(reply.get("group_target_cover") or 0)
+    # The gate pause's settings (gate_says); an answer without the key -- a
+    # retry, an older decide.py -- leaves them as they were.
+    if "gate_pause" in reply:
+        state["gate_pause"] = reply.get("gate_pause")
+        if not state["gate_pause"]:
+            end_pause(state, state.setdefault("gate", {}), "switched off")
     # An instruction stays on screen until someone confirms it, even after the
     # readings settle back: someone walking past five minutes later still has
     # to see that the destoner was meant to be changed. screen.shown_reading
@@ -921,7 +1051,7 @@ def main():
                     ignition.offer(state, log)
                     if ignition.ENABLED:
                         state["ignition"] = dict(ignition.status)
-                    on_grid = wait != IDLE_RECHECK_S
+                    on_grid = wait != IDLE_RECHECK_S and not idle_wait_now[0]
                     next_at = (slot if on_grid else now_utc()) + timedelta(seconds=wait)
                     state["next_at"] = iso(next_at)
                     save_state(state)

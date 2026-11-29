@@ -452,7 +452,9 @@ def check_loop(full):
                      f"En marche, mais rien de nouveau depuis {minutes(age)}.", fix="restart_loop")
     r = state.get("reading") or {}
     line = state.get("line") or {}
-    if line.get("running") is False:
+    if line.get("running") is False and line.get("by") == "gate":
+        what = "ligne arrêtée (la porte du séchoir ne s'ouvre plus), pas de photo en attendant"
+    elif line.get("running") is False:
         what = "ligne arrêtée, en attente"
     elif line.get("product") is False:
         what = "pas de produit sur la chute"

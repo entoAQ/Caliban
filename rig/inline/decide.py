@@ -294,6 +294,23 @@ INLINE_DEFAULTS = {
     "gate_stop_s": 600,
     "gate_restart_hold_s": 360,
     "gate_wait_s": 5,
+    # No photo (no flash) while the gate has been quiet gate_hold_after_s or
+    # more, however long (Tim, 2026-11-29: no gate, no product -- 11-16 ran
+    # rework with the dryer off, and weekly shutdowns are skipped too), and
+    # none until gate_resume_s after it opens again (the product reaches the
+    # chute ~3 min after the gate's first opening, p25 2.4). Replaces the
+    # motion check; with no answer from the bridge, the motion check decides
+    # as before. Rework with the dryer off gets no readings: switch this off
+    # for it.
+    # 11-08..11-22: photos at 4-30 min quiet were 15% of all (~330 flashes a
+    # day) and saw 10% of the product, at ME% 4.6 against 4.3: a lot's ME%
+    # moves ~0.03 without them. Costs plant-server reads: one every
+    # gate_poll_s while paused (3 x gate_poll_s once past gate_hold_max_s),
+    # one each time the last known opening is gate_hold_after_s old while
+    # running (~every 3-4 min).
+    "gate_pause": False,
+    "gate_resume_s": 150,
+    "gate_poll_s": 60,
 }
 
 
@@ -638,7 +655,7 @@ def inline_settings():
                     "settle_min", "turn_max_cm", "turn_run_max_cm", "decrease_pause_min",
                     "decrease_max_in_row", "turn_max_qt", "turn_run_max_qt", "interval_s",
                     "window_gap_s", "gate_hold_after_s", "gate_hold_max_s", "gate_stop_s",
-                    "gate_restart_hold_s", "gate_wait_s"):
+                    "gate_restart_hold_s", "gate_wait_s", "gate_resume_s", "gate_poll_s"):
             try:
                 settings[key] = int(overrides[key])
             except (KeyError, TypeError, ValueError):
@@ -655,7 +672,7 @@ def inline_settings():
             except (KeyError, TypeError, ValueError):
                 pass
         for key in ("offline_alert", "teams", "ai_fallback", "adaptive_turns", "dust_mask", "decision_drop_one",
-                    "interval_always", "settle_break", "gate_hold",
+                    "interval_always", "settle_break", "gate_hold", "gate_pause",
                     "exclude_strip", "read_south"):
             if isinstance(overrides.get(key), bool):
                 settings[key] = overrides[key]
@@ -696,6 +713,8 @@ def inline_settings():
     settings["gate_stop_s"] = max(240, min(1800, settings["gate_stop_s"]))
     settings["gate_restart_hold_s"] = max(0, min(1800, settings["gate_restart_hold_s"]))
     settings["gate_wait_s"] = max(1, min(10, settings["gate_wait_s"]))
+    settings["gate_resume_s"] = max(0, min(600, settings["gate_resume_s"]))
+    settings["gate_poll_s"] = max(30, min(300, settings["gate_poll_s"]))
     settings["decrease_min_cover"] = max(0.0, min(1.0, settings["decrease_min_cover"]))
     settings["turn_gain_per_cm"] = max(0.25, min(4.0, settings["turn_gain_per_cm"]))
     settings["turn_max_cm"] = max(TURN_MIN_CM, min(TURN_HARD_MAX_CM, settings["turn_max_cm"]))
@@ -1245,15 +1264,16 @@ GATE_BACKOFF_S = 300     # after a failure, don't ask again for 5 min
 _gate = {"answer": None, "at": 0.0, "failed_at": 0.0}
 
 
-def gate_openings(settings):
+def gate_openings(settings, max_age_s=GATE_CACHE_S):
     """The dryer gate's openings of the last 45 min from the Ignition bridge:
     {"openings": [epoch s, ...], "from": epoch s, "age_s": how old the answer
     is}, or {"error": why}. Asked through ariel_gate_request; waits up to
-    gate_wait_s for the bridge on Prosperos-island to answer. Kept
-    GATE_CACHE_S, and nothing is asked for GATE_BACKOFF_S after a failure, so
-    a bridge that is down costs one wait every 5 min, not one per reading."""
+    gate_wait_s for the bridge on Prosperos-island to answer. An answer is
+    reused while under max_age_s old (loop.py's pause shares it), and nothing
+    is asked for GATE_BACKOFF_S after a failure, so a bridge that is down
+    costs one wait every 5 min, not one per reading."""
     now = time.time()
-    if _gate["answer"] and now - _gate["at"] < GATE_CACHE_S:
+    if _gate["answer"] and now - _gate["at"] < max_age_s:
         return {**_gate["answer"], "age_s": round(now - _gate["at"])}
     if now - _gate["failed_at"] < GATE_BACKOFF_S:
         return {"error": "pause après échec"}
@@ -1282,6 +1302,17 @@ def gate_openings(settings):
         _gate["failed_at"] = now
         print(f"[gate lookup failed] {type(e).__name__}: {e}")
         return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def gate_pause_settings(settings=None):
+    """What loop.py's gate pause needs, or None when "gate_pause" is off.
+    Without settings, read fresh (inline_settings): a paused rig takes no
+    readings, so it asks for them itself to see the pause switched off."""
+    settings = settings if settings is not None else inline_settings()
+    if not settings["gate_pause"]:
+        return None
+    return {k: settings[k] for k in ("gate_hold_after_s", "gate_hold_max_s", "gate_stop_s",
+                                     "gate_resume_s", "gate_poll_s", "gate_wait_s")}
 
 
 def gate_hold_reason(gate, settings, now=None):
@@ -1359,6 +1390,9 @@ def _inline_response(reading_id, decider, settings, recorded_id=None):
         # coverage reaches group_target_cover (0 = fixed group_size).
         "group_max": settings["group_max"],
         "group_target_cover": settings["group_target_cover"],
+        # loop.py's pause while the dryer gate is quiet (None: off, the
+        # motion check decides as before).
+        "gate_pause": gate_pause_settings(settings),
         # The lines the instruction is decided against, for the screen's trend.
         "thresholds": {"decrease_below": settings["decrease_below"],
                        "increase_at": settings["increase_at"]},
