@@ -1087,8 +1087,9 @@ def main():
                     # Cam1's row for Ignition (ignition.py): handed to a
                     # background thread, so it never delays the next photo.
                     ignition.offer(state, log)
-                    if ignition.ENABLED:
-                        state["ignition"] = dict(ignition.status)
+                    # Always, so a pause (IGNITION_SQL_SERVER commented out)
+                    # shows enabled: False instead of the last status before it.
+                    state["ignition"] = dict(ignition.status)
                     on_grid = wait != IDLE_RECHECK_S and not idle_wait_now[0]
                     next_at = (slot if on_grid else now_utc()) + timedelta(seconds=wait)
                     state["next_at"] = iso(next_at)
