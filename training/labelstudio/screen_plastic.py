@@ -64,6 +64,36 @@ MAX_COLOUR = 5000    # colour blob larger than this: a glove or a hand in the ch
 GLOSS_S = 44         # white blob whose clipped core is this saturated or more: gloss on a pale
                      # larva, faintly yellow (45-68), not white plastic (36 and below; 42 on one
                      # piece from 2026-11-03) -- 2026-11-10, 27 gloss vs 13 pieces sorted by eye
+# Bare blue chute on thin flow (2026-11-30, cycles 1120-1122: 360 of 369 flagged
+# photos): the chute paint sits at S ~85, H ~101, and where the flash falls off
+# at the left side patches tip over the colour test's S > 90. A real coloured
+# piece is far more saturated than the same-hue pixels around it (lift 82-132
+# on the 5 kept 2026-11-02..08); the chute patches lift 5-12 over their own
+# surround. Same-hue: hue within HUE_NEAR, S > 40, in the RING band.
+COLOUR_LIFT = 40
+HUE_NEAR = 10
+# Shadow edge (2026-11-30, the next false spot once bare chute was gone: 11 of
+# 46 kept 11-20..27): the soft shadow of a falling larva on the blue chute
+# reads as saturated blue. Its hue is the chute's (97-100) and it is dark next
+# to the lit chute around it: V 0.50-0.70 of that chute's (same hue, S < 90,
+# 75th percentile). The two blue pieces found, same hue, were 1.02 and 1.36.
+SHADOW_V = 0.75
+# Both chute tests apply only to blobs of the chute's own hue (bare chute
+# 100-101, shadows 97-100, H in OpenCV's 0-180). Outside it they cut real
+# pieces: a red piece on 2026-11-26 lifted only 42 over the red-brown
+# larvae around it; green and teal pieces are H 80-92.
+CHUTE_HUE = (95, 105)
+# Grain (2026-11-30, the main false white spot once Tim had labelled 11-20..29:
+# 73 white spots he cleared vs 38 he kept as Plastique): wheat/straw rods are
+# long and thin, the plastic found so far mostly chips and flakes, and the
+# plastic sticks short (<= 32 px long, 11-02, 11-14, 11-25). A white spot is
+# dropped when its pale object -- bright, not strongly coloured, not chute
+# blue, connected to the spot, within ROD_REACH px -- is ROD_ELONG times longer
+# than wide and ROD_LEN px long or more: 33 of the 73 grain, none of the 38.
+# Yellowness would take ~5 more but sits 1-3 points from a real piece.
+ROD_ELONG = 2.8
+ROD_LEN = 40
+ROD_REACH = 90
 
 
 def masks(img):
@@ -103,6 +133,53 @@ def chute_around(img, box):
     return float(np.percentile(hsv[..., 2][chute], 75)) if chute.sum() > 30 else None
 
 
+def chute_colour(img, box):
+    """-> (hue, lift, darkness) of a colour blob: its median hue; how much more
+    saturated it is than the same-hue pixels in a RING px band around it (its
+    whole saturation when nothing around shares its hue); its brightness over
+    that of the lit same-hue chute around it (inf when there is too little)."""
+    x, y, w, h = box
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = max(0, x - RING), max(0, y - RING), min(W, x + w + RING), min(H, y + h + RING)
+    hsv = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV).astype(int)
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    inner = np.zeros(hsv.shape[:2], bool)
+    inner[y - y0:y - y0 + h, x - x0:x - x0 + w] = True
+    core = inner & (sat > 90)
+    if not core.any():
+        core = inner
+    bh, bs, bv = np.median(hue[core]), np.median(sat[core]), np.median(val[core])
+    dh = np.abs(hue - bh)
+    near = ~inner & (np.minimum(dh, 180 - dh) <= HUE_NEAR)
+    same = near & (sat > 40)
+    lift = bs - (np.median(sat[same]) if same.sum() > 30 else 0)
+    lit = near & (sat < 90)
+    dark = bv / max(np.percentile(val[lit], 75), 1) if lit.sum() > 30 else float("inf")
+    return float(bh), float(lift), float(dark)
+
+
+def pale_object(img, box):
+    """-> (length, length / width) of the pale object a white spot is part of
+    (minimum-area rectangle), or None when the spot touches none."""
+    x, y, w, h = box
+    H, W = img.shape[:2]
+    R = ROD_REACH
+    x0, y0, x1, y1 = max(0, x - R), max(0, y - R), min(W, x + w + R), min(H, y + h + R)
+    hsv = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV).astype(int)
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    chute = (hue >= 85) & (hue <= 115) & (sat >= 15)
+    pale = ((val >= 170) & (sat < 110) & ~chute).astype(np.uint8)
+    _, lab, st, _ = cv2.connectedComponentsWithStats(pale, connectivity=8)
+    ids = np.unique(lab[y - y0:y - y0 + h, x - x0:x - x0 + w])
+    ids = ids[ids > 0]
+    if not len(ids):
+        return None
+    m = lab == ids[np.argmax(st[ids, 4])]
+    pts = np.column_stack(np.nonzero(m))[:, ::-1].astype(np.float32)
+    _, (a, b), _ = cv2.minAreaRect(pts)
+    return max(a, b), max(a, b) / max(1.0, min(a, b))
+
+
 def why_not(img, blob, kind):
     """-> why a blob is not a candidate piece, or None if it is."""
     x, y, w, h = blob["box"]
@@ -115,11 +192,21 @@ def why_not(img, blob, kind):
         return "steel bar"
     if kind == "colour" and blob["area"] > MAX_COLOUR:
         return "hand or glove"
+    if kind == "colour":
+        hue, lift, dark = chute_colour(img, blob["box"])
+        if CHUTE_HUE[0] <= hue <= CHUTE_HUE[1]:
+            if lift < COLOUR_LIFT:
+                return "bare chute (no more saturated than around it)"
+            if dark < SHADOW_V:
+                return "shadow on the chute"
     if kind == "white":
         core = cv2.cvtColor(img[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
         bright = core[..., 2] >= 240
         if bright.sum() >= 3 and core[..., 1][bright].mean() >= GLOSS_S:
             return "gloss on a larva"
+        rod = pale_object(img, blob["box"])
+        if rod and rod[0] >= ROD_LEN and rod[1] >= ROD_ELONG:
+            return "grain rod (long and thin)"
     v = chute_around(img, blob["box"])
     if v is None:
         return "no chute around (hand or pile)"
