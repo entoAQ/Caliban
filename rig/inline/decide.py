@@ -1663,6 +1663,79 @@ def upload_photos(reading_id, paths, api_key, log):
     return stored
 
 
+# Plastic seen by the detector -> a Teams card to Tim with the piece shown and
+# buttons to judge it (plastic_alert.sql, 2026-11-30). Boxes from this score
+# up, at most this many per reading, best first. Never part of the reading:
+# any fault here is logged and the reading goes on as if there were none.
+PLASTIC_ALERT_MIN = 0.3
+PLASTIC_ALERT_MAX = 3
+PLASTIC_THUMB_PX = 240      # the card's embedded crop (Teams cards: ~28 kB in all)
+PLASTIC_ZOOM_PX = 720       # the enlarged crop behind « Agrandir »
+# Each crop spans this many times the box's longer side: the card's shows the
+# piece in its surroundings, the enlarged one more of the chute around it at
+# about 3-4x (more is only blur: the camera's frame is 1332x990).
+PLASTIC_THUMB_REACH = 5
+PLASTIC_ZOOM_REACH = 10
+
+
+def _plastic_crop(img, box, reach, size, quality):
+    """A square crop of a PIL image around box ([x0, y0, x1, y1] fractions),
+    `reach` times the box's longer side (at least 40 px a side), the box drawn,
+    scaled to size px -> JPEG bytes."""
+    from PIL import Image, ImageDraw
+    w, h = img.size
+    x0, y0, x1, y1 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+    half = max(40.0, reach * max(x1 - x0, y1 - y0) / 2)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    left, top = int(max(0, min(w - 2 * half, cx - half))), int(max(0, min(h - 2 * half, cy - half)))
+    crop = img.crop((left, top, int(left + 2 * half), int(top + 2 * half))).resize((size, size), Image.LANCZOS)
+    k = size / (2 * half)
+    pad = max(3, size // 80)
+    ImageDraw.Draw(crop).rectangle([(x0 - left) * k - pad, (y0 - top) * k - pad,
+                                    (x1 - left) * k + pad, (y1 - top) * k + pad],
+                                   outline=(255, 0, 255), width=max(2, size // 160))
+    buf = io.BytesIO()
+    crop.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def plastic_alerts(reading_id, paths, row, stored, api_key, log):
+    """The reading's Plastique boxes worth showing Tim, each with its crops:
+    the enlarged one uploaded beside the photos (rig-upload pl=n -- before the
+    reading is recorded, as rig-upload requires), the small one inline for
+    the card. -> the list for ariel_record_plastic(), [] when there is none."""
+    import base64
+    import requests
+    from PIL import Image
+    yolo = (row.get("mesures") or {}).get("yolo") or {}
+    found = []
+    for k, ph in enumerate(yolo.get("photos") or [], start=1):
+        for b in ((ph.get("plastique") or {}).get("boxes") or []):
+            if len(b) >= 5 and b[4] >= PLASTIC_ALERT_MIN:
+                found.append((b[4], k, [float(v) for v in b[:4]]))
+    out = []
+    for n, (score, k, box) in enumerate(sorted(found, reverse=True)[:PLASTIC_ALERT_MAX], start=1):
+        try:
+            img = Image.open(paths[k - 1]).convert("RGB")
+            thumb = _plastic_crop(img, box, PLASTIC_THUMB_REACH, PLASTIC_THUMB_PX, 75)
+            zoom = _plastic_crop(img, box, PLASTIC_ZOOM_REACH, PLASTIC_ZOOM_PX, 90)
+            zoom_path = None
+            try:
+                resp = requests.post(UPLOAD_URL, params={"reading_id": reading_id, "pl": str(n)}, data=zoom,
+                                     timeout=UPLOAD_TIMEOUT,
+                                     headers={"X-API-Key": api_key, "Content-Type": "image/jpeg"})
+                resp.raise_for_status()
+                zoom_path = resp.json()["path"]
+            except Exception as e:
+                log(f"[plastic crop upload failed] {reading_id}-pl{n}: {type(e).__name__}: {e}")
+            out.append({"k": k, "box": [round(v, 4) for v in box], "score": round(float(score), 2),
+                        "photo_path": stored[k - 1] if k - 1 < len(stored) else None,
+                        "zoom_path": zoom_path, "thumb": base64.b64encode(thumb).decode()})
+        except Exception as e:
+            log(f"[plastic crop failed] {reading_id} photo {k}: {type(e).__name__}: {e}")
+    return out
+
+
 def record(data, paths, api_key, log):
     """What Caliban's /inline/readings did, here: decide, store the photos, record
     the reading. Returns the reply. Raises Refused like decide(), and a database
@@ -1684,11 +1757,23 @@ def record(data, paths, api_key, log):
     else:
         row["mesures"].pop("groupe", None)
     try:
+        plastic = plastic_alerts(data["reading_id"], paths, row, stored, api_key, log)
+    except Exception as e:
+        plastic = []
+        log(f"[plastic alerts failed] {data['reading_id']}: {type(e).__name__}: {e}")
+    try:
         reply["recorded_id"] = str(_query("select public.ariel_record_reading(%s::jsonb) as id",
                                           (json.dumps(row, default=str),))[0]["id"])
     except Exception as e:
         # Caliban showed the instruction even when recording failed; so does this.
         log(f"[inline recording failed] {data['reading_id']}: {type(e).__name__}: {e}")
+    if plastic and reply.get("recorded_id"):
+        try:
+            _query("select public.ariel_record_plastic(%s::jsonb) as n",
+                   (json.dumps({"reading_id": data["reading_id"], "alerts": plastic,
+                                "model": ((row.get("mesures") or {}).get("yolo") or {}).get("version")}),))
+        except Exception as e:
+            log(f"[plastic alert not recorded] {data['reading_id']}: {type(e).__name__}: {e}")
     if reply.get("record_only"):
         # Recorded, but the Pi must treat it as too little product: no
         # instruction on screen, no row for Ignition (record_only_reading).
