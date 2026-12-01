@@ -65,10 +65,14 @@ def fetch_lots(url, auth):
         ("select", "id,code"), ("code", "in.(me_organic_wt,bulk_density)")])}
     lots = rest("lots", [("select", "id,lot_number,packaged_at"), ("legacy_import", "is.false"),
                          ("packaged_at", f"gte.{CHUTE_MOUNTED}"), ("order", "packaged_at,lot_number")])
-    results = rest("test_results", [
-        ("select", "lot_id,test_id,result_value,notes"), ("is_superseded", "is.false"),
-        ("test_id", f"in.({tests['me_organic_wt']},{tests['bulk_density']})"),
-        ("lot_id", "in.(%s)" % ",".join(str(l["id"]) for l in lots)), ("order", "created_at.desc")])
+    # In batches: every lot id in one URL passed 25 kB at 656 lots (2026-12-01)
+    # and the gateway answers 400.
+    results = []
+    for i in range(0, len(lots), 200):
+        results += rest("test_results", [
+            ("select", "lot_id,test_id,result_value,notes"), ("is_superseded", "is.false"),
+            ("test_id", f"in.({tests['me_organic_wt']},{tests['bulk_density']})"),
+            ("lot_id", "in.(%s)" % ",".join(str(l["id"]) for l in lots[i:i + 200])), ("order", "created_at.desc")])
     latest = {}
     for r in results:
         # Lots released on the inline estimate carry it as a test result,
