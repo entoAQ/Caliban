@@ -108,6 +108,21 @@ BICOLORE = 3
 # whether the model starts finding the pieces the lab counts (plastic_nc);
 # nothing decides on it and it is never in the MEO numbers.
 PLASTIQUE = 5
+# Bare chute ringed by larvae (2026-12-04, Tim's verdicts on the Teams cards
+# 12-01..12-04): the most common false Plastique is a gap between larvae where
+# the chute shows through, pale on the light frames. Its middle is the chute's
+# blue (blue over red) and no brighter than the lit chute around it; the pieces
+# found are white or cream (blue under red) and well above it. A box is left
+# out of "plastique" (counted in "chute") when the middle half of it has blue
+# over red by CHUTE_GAP_BLUE or more, at most CHUTE_GAP_LIFT more than the
+# bluish pixels within CHUTE_GAP_REACH box sides around (green and teal pieces
+# are 16-124 above them, the gaps -15..3), and its brightness is at most their
+# 75th percentile: 7 of the 15 cleared, 6 of the 7 kept (the 7th, 12-02 17:51,
+# looks like chute too). Of the 66 labelled pieces, one box goes: the shaded
+# end of a teal strip (11-20 02:28) whose main box stays.
+CHUTE_GAP_BLUE = 3
+CHUTE_GAP_LIFT = 10
+CHUTE_GAP_REACH = 3
 LARVA_MIN_SHARE = 0.05  # larva_length(): a nearly empty chute says little
 LARVA_MIN = 3           # isolated larvae needed on a photo
 
@@ -257,6 +272,32 @@ def detect_tiles(tiles):
                 found.append((int(c), max(0.0, x0), max(0.0, y0), min(w, x1), min(h, y1), float(score[j])))
         out.append(found)
     return out
+
+
+def chute_gap(a, x0, y0, x1, y1):
+    """True when the box (photo px) on RGB uint8 `a` is bare chute showing
+    between larvae rather than a piece (CHUTE_GAP_BLUE above)."""
+    h, w = a.shape[:2]
+    x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(round(x1))), min(h, int(round(y1)))
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return False
+    dx, dy = (x1 - x0) // 4, (y1 - y0) // 4
+    core = a[y0 + dy:y1 - dy, x0 + dx:x1 - dx].reshape(-1, 3).astype(np.int16)
+    if not len(core):
+        return False
+    blue = np.median(core[:, 2] - core[:, 0])
+    if blue < CHUTE_GAP_BLUE:
+        return False
+    r = CHUTE_GAP_REACH * max(x1 - x0, y1 - y0)
+    X0, Y0, X1, Y1 = max(0, x0 - r), max(0, y0 - r), min(w, x1 + r), min(h, y1 + r)
+    around = a[Y0:Y1, X0:X1].astype(np.int16)
+    keep = np.ones(around.shape[:2], bool)
+    keep[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0] = False
+    p = around[keep]
+    chute = p[p[:, 2] > p[:, 0] + 5]
+    if len(chute) < 30 or blue > np.median(chute[:, 2] - chute[:, 0]) + CHUTE_GAP_LIFT:
+        return False
+    return bool(np.median(core.max(axis=1)) <= np.percentile(chute.max(axis=1), 75))
 
 
 class Background:
@@ -692,7 +733,7 @@ def measure(path, background=None, at=None, extras=True):
     rects = full_tiles(h, w)
     tiles += [np.ascontiguousarray(a[y0:y1, x0:x1]) for x0, y0, x1, y1 in rects[ROWS * COLS:]]
     own = owners(h, w)
-    meo_n, boxes, bi_boxes, pl_boxes = 0, [], [], []
+    meo_n, boxes, bi_boxes, pl_boxes, pl_chute = 0, [], [], [], 0
     ox, oy = int(w * CROP_LEFT), int(h * CROP_TOP)
     for k, found in enumerate(detect_tiles(tiles)):
         tx, ty = rects[k][:2]
@@ -718,7 +759,9 @@ def measure(path, background=None, at=None, extras=True):
                            max(0, int(round(tx + x0))):int(round(tx + x1))] = True
                 bi_boxes.append([round(float(tx + x0) / w, 4), round(float(ty + y0) / h, 4),
                                  round(float(tx + x1) / w, 4), round(float(ty + y1) / h, 4), round(float(score), 2)])
-            if c == PLASTIQUE:
+            if c == PLASTIQUE and chute_gap(a, tx + x0, ty + y0, tx + x1, ty + y1):
+                pl_chute += 1
+            elif c == PLASTIQUE:
                 pl_boxes.append([round(float(tx + x0) / w, 4), round(float(ty + y0) / h, 4),
                                  round(float(tx + x1) / w, 4), round(float(ty + y1) / h, 4), round(float(score), 2)])
             if c == MEO:
@@ -746,7 +789,7 @@ def measure(path, background=None, at=None, extras=True):
                      "product_px": int((product & not_strip).sum())},
            "bicolore": {"n": len(bi_boxes), "px": int(covered_bi.sum()),
                         "boxes": sorted(bi_boxes, key=lambda b: -b[4])[:MAX_BOXES]},
-           "plastique": {"n": len(pl_boxes), "boxes": sorted(pl_boxes, key=lambda b: -b[4])[:MAX_BOXES]}}
+           "plastique": {"n": len(pl_boxes), "chute": pl_chute, "boxes": sorted(pl_boxes, key=lambda b: -b[4])[:MAX_BOXES]}}
     # Never at the cost of the reading: the MEO numbers above decide, this
     # only feeds an estimate.
     if extras:
