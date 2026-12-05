@@ -796,20 +796,43 @@ def _edge_crispness(array, region=(0.10, 0.22, 1.0, 1.0)):
     return float(np.var(lap(half)) / max(np.var(lap(halve(half))), 1e-6))
 
 
-def _edge_energy(array, region=(0.10, 0.22, 1.0, 1.0)):
-    """Edge energy at half size, over the squared mean brightness. Unlike
-    _edge_crispness, this falls to ~0 on a badly blurred frame: there the
-    ratio of two near-zero, noise-only energies came out high (2026-12-05,
-    79 on a wholly blurred frame). It does move with how much product is in
-    view, so go by the median of a few photos."""
+def _edge_steepness(array, region=(0.10, 0.22, 1.0, 1.0), min_step=20.0):
+    """How narrow the edges are, whatever is in view: at each strong edge
+    (a gradient peak with a brightness step of at least min_step across a
+    9 px window, at half size), the gradient over that step -- ~1 / edge
+    width in px -- and the median of the crisper half of them. Neither the
+    amount of product nor its brightness moves it, only focus.
+
+    2026-12-05, 40 recent photos with Gaussian blur added: 0.441 sharp
+    (photo to photo 0.436-0.446), 0.408 at 1 px blur, 0.344 at 2, 0.245 at 4,
+    0.19 wholly blurred. Replaced edge energy, which swung 400-720 with the
+    product in view alone, and the fine/coarse ratio (_edge_crispness),
+    which rose on a wholly blurred frame. None with too few edges."""
     import numpy as np
     h, w = array.shape[:2]
     x0, y0, x1, y1 = region
     g = array[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)].astype(np.float32).mean(axis=2)
     g = g[:g.shape[0] // 2 * 2, :g.shape[1] // 2 * 2]
     g = (g[0::2, 0::2] + g[1::2, 0::2] + g[0::2, 1::2] + g[1::2, 1::2]) / 4
-    lap = 4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
-    return float(np.var(lap) / max(float(g.mean()) ** 2, 1.0))
+
+    def spread(a, r, fn):
+        out = a.copy()
+        for d in range(1, r + 1):
+            for ax in (0, 1):
+                out = fn(out, np.roll(a, d, ax))
+                out = fn(out, np.roll(a, -d, ax))
+        return out
+
+    grad = np.hypot((g[1:-1, 2:] - g[1:-1, :-2]) / 2, (g[2:, 1:-1] - g[:-2, 1:-1]) / 2)
+    c = g[1:-1, 1:-1]
+    step = spread(c, 4, np.maximum) - spread(c, 4, np.minimum)
+    sel = (grad >= spread(grad, 1, np.maximum)) & (step >= min_step) & (grad > 0)
+    sel[:5] = sel[-5:] = False
+    sel[:, :5] = sel[:, -5:] = False
+    if sel.sum() < 500:
+        return None
+    r = grad[sel] / step[sel]
+    return float(np.median(r[r >= np.median(r)]))
 
 
 def focus_live(port=8000, every_s=30.0):
@@ -871,19 +894,24 @@ def focus_live(port=8000, every_s=30.0):
                 time.sleep(every_s)
                 continue
             a = keep["array"]
-            v = 10000 * _edge_energy(a)
-            scores = (scores + [v])[-3:]
-            run = statistics.median(scores)
-            if len(scores) == 3:
-                best = max(best, run)
+            e = _edge_steepness(a)
             h, w = a.shape[:2]
             buf = io.BytesIO()
             Image.fromarray(a[h // 2 - 250:h // 2 + 250, w // 2 - 400:w // 2 + 400, ::-1].copy()).save(
                 buf, "JPEG", quality=92)
-            text = f"edge energy {v:.1f} &nbsp; last 3: <b>{run:.1f}</b> &nbsp; best run so far {best:.1f}"
+            if e is None:
+                text = "too few edges to score (no product, or far out of focus)"
+                print(f"  {text}", flush=True)
+            else:
+                v = 100 * e
+                scores = (scores + [v])[-3:]
+                run = statistics.median(scores)
+                if len(scores) == 3:
+                    best = max(best, run)
+                text = f"edge steepness {v:.1f} &nbsp; last 3: <b>{run:.1f}</b> &nbsp; best run so far {best:.1f}"
+                print(f"  edge steepness {v:5.1f}   last 3 {run:5.1f}   best {best:5.1f}", flush=True)
             with lock:
                 latest["jpg"], latest["text"] = buf.getvalue(), text
-            print(f"  edge energy {v:5.1f}   last 3 {run:5.1f}   best {best:5.1f}", flush=True)
             gc.collect()
             time.sleep(every_s)
     except KeyboardInterrupt:
