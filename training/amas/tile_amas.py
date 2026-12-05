@@ -11,7 +11,9 @@ usable, whether or not the rest of its photo is done.
 
 Photos added by add_plastic_photos.py carry the colour check's plastic
 spots; they are cut to the tiles too (plastic_boxes), for sync_amas.py and
-prelabel_amas.py to pre-fill.
+prelabel_amas.py to pre-fill. Photos added by add_alert_photos.py carry the
+cleared alerts' boxes too (spot_blobs): a tile holding one is marked "spot",
+queued with nothing pre-filled as Plastique.
 
 Also counts each tile's product pixels (rig/inline/flashcam.py
 product_share, at full resolution), the denominator of the lot ratio.
@@ -70,19 +72,29 @@ def main():
                                "width": part.shape[1], "height": part.shape[0],
                                "product_px": product_px(part)}
                 index[tile].pop("plastic_blobs", None)
-                if "plastic_blobs" in d:
-                    # Colour-check spots (add_plastic_photos.py), whole-photo
-                    # px [x, y, w, h], cut to this tile; slivers under 3 px dropped.
-                    tx0 = int(w * CROP_LEFT) + c * cw // COLS
-                    ty0 = int(h * CROP_TOP) + r * ch // ROWS
-                    tx1, ty1 = tx0 + part.shape[1], ty0 + part.shape[0]
+                index[tile].pop("spot_blobs", None)
+                tx0 = int(w * CROP_LEFT) + c * cw // COLS
+                ty0 = int(h * CROP_TOP) + r * ch // ROWS
+                tx1, ty1 = tx0 + part.shape[1], ty0 + part.shape[0]
+
+                def cut(blobs):
+                    """Whole-photo px [x, y, w, h] cut to this tile; slivers
+                    under 3 px dropped."""
                     boxes = []
-                    for bx, by, bw, bh in d["plastic_blobs"]:
+                    for bx, by, bw, bh in blobs:
                         x0, y0 = max(bx, tx0), max(by, ty0)
                         x1, y1 = min(bx + bw, tx1), min(by + bh, ty1)
                         if x1 - x0 >= 3 and y1 - y0 >= 3:
                             boxes.append([x0 - tx0, y0 - ty0, x1 - x0, y1 - y0])
-                    index[tile]["plastic_boxes"] = boxes
+                    return boxes
+                if "plastic_blobs" in d:
+                    # Colour-check spots (add_plastic_photos.py) or confirmed
+                    # alerts (add_alert_photos.py): pre-filled as Plastique.
+                    index[tile]["plastic_boxes"] = cut(d["plastic_blobs"])
+                if "spot_blobs" in d and cut(d["spot_blobs"]):
+                    # Cleared alerts (add_alert_photos.py): the tile is queued,
+                    # nothing pre-filled as Plastique.
+                    index[tile]["spot"] = True
     out.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"{len(index)} tiles from {len(photos)} photos in {TILES}")
 

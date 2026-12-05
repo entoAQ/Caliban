@@ -108,7 +108,7 @@ def main():
 
     def rank(t):
         d = index[t["data"]["tile"]]
-        return (0 if d.get("plastic_boxes") else 1,) + order(d, t)
+        return (0 if d.get("plastic_boxes") or d.get("spot") else 1,) + order(d, t)
 
     def order(d, t):
         mix = zlib.crc32(d["photo"].encode())

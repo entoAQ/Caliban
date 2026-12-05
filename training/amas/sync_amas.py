@@ -92,7 +92,7 @@ INSTRUCTIONS = """<p>Each task is one tile, a sixth of a photo. Draw a box aroun
 
 def overstocked(d):
     """A tile (tiles.json entry) whose photo is too piled to label."""
-    return bool(d) and not d.get("plastic_boxes") and (d.get("product_share") or 0) > OVERSTOCKED
+    return bool(d) and not d.get("plastic_boxes") and not d.get("spot") and (d.get("product_share") or 0) > OVERSTOCKED
 
 
 def find_project():
@@ -235,8 +235,9 @@ def main():
            and ("plastic_screen" in d or d["lot_number"] in wanted) and (AMAS / "tiles" / d["tile"]).exists()
            and (d["lot_number"] >= FIRST_LOT or d.get("training_only"))
            and (d.get("taken_at") or "") >= LOOK_CUT and not overstocked(d) and not blurry(d.get("taken_at"))
-           # add_plastic_photos.py: only the tiles with a colour-check spot
-           and not (d.get("spot_tiles_only") and not d.get("plastic_boxes"))]
+           # add_plastic_photos.py / add_alert_photos.py: only the tiles with
+           # a colour-check spot or a judged alert's box
+           and not (d.get("spot_tiles_only") and not d.get("plastic_boxes") and not d.get("spot"))]
     held = sorted({d["lot_number"] for d in index.values() if d["tile"] in parked and d["lot_number"] in wanted})
     if held:
         print(f"Parked tiles of {', '.join(held)} stay out: python park_amas.py --unpark {' '.join(held)} "
