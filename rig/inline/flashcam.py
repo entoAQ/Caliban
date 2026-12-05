@@ -796,6 +796,22 @@ def _edge_crispness(array, region=(0.10, 0.22, 1.0, 1.0)):
     return float(np.var(lap(half)) / max(np.var(lap(halve(half))), 1e-6))
 
 
+def _edge_energy(array, region=(0.10, 0.22, 1.0, 1.0)):
+    """Edge energy at half size, over the squared mean brightness. Unlike
+    _edge_crispness, this falls to ~0 on a badly blurred frame: there the
+    ratio of two near-zero, noise-only energies came out high (2026-12-05,
+    79 on a wholly blurred frame). It does move with how much product is in
+    view, so go by the median of a few photos."""
+    import numpy as np
+    h, w = array.shape[:2]
+    x0, y0, x1, y1 = region
+    g = array[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)].astype(np.float32).mean(axis=2)
+    g = g[:g.shape[0] // 2 * 2, :g.shape[1] // 2 * 2]
+    g = (g[0::2, 0::2] + g[1::2, 0::2] + g[0::2, 1::2] + g[1::2, 1::2]) / 4
+    lap = 4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]
+    return float(np.var(lap) / max(float(g.mean()) ** 2, 1.0))
+
+
 def focus_live(port=8000, every_s=30.0):
     """Focus the HQ camera's lens ring by hand on the running line.
 
@@ -855,7 +871,7 @@ def focus_live(port=8000, every_s=30.0):
                 time.sleep(every_s)
                 continue
             a = keep["array"]
-            v = 100 * _edge_crispness(a)
+            v = 10000 * _edge_energy(a)
             scores = (scores + [v])[-3:]
             run = statistics.median(scores)
             if len(scores) == 3:
@@ -864,10 +880,10 @@ def focus_live(port=8000, every_s=30.0):
             buf = io.BytesIO()
             Image.fromarray(a[h // 2 - 250:h // 2 + 250, w // 2 - 400:w // 2 + 400, ::-1].copy()).save(
                 buf, "JPEG", quality=92)
-            text = f"crispness {v:.1f} &nbsp; last 3: <b>{run:.1f}</b> &nbsp; best run so far {best:.1f}"
+            text = f"edge energy {v:.1f} &nbsp; last 3: <b>{run:.1f}</b> &nbsp; best run so far {best:.1f}"
             with lock:
                 latest["jpg"], latest["text"] = buf.getvalue(), text
-            print(f"  crispness {v:5.1f}   last 3 {run:5.1f}   best {best:5.1f}", flush=True)
+            print(f"  edge energy {v:5.1f}   last 3 {run:5.1f}   best {best:5.1f}", flush=True)
             gc.collect()
             time.sleep(every_s)
     except KeyboardInterrupt:
