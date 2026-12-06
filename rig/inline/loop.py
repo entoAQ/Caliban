@@ -820,7 +820,15 @@ def take_reading(state):
     idle_wait_now[0] = bool(paused)
     if paused and not record_all:
         return int(wait_s)
-    stopped = paused is True or (paused is None and line_running(state, cam_settings) is False)
+    line = state.setdefault("line", {})
+    if paused is False and line.get("running") is False:
+        # The gate says feeding and the motion check is skipped, so a stop the
+        # motion check saw while the gate went unanswered would otherwise stay
+        # on screen for good (2026-12-06: LIGNE ARRETEE from 08:20 over a full,
+        # running chute). Not a real stop: no DIMINUER reset.
+        log("gate feeding: clearing a stop left by the motion check")
+        line.update(running=True, since=None, by=None)
+    stopped =paused is True or (paused is None and line_running(state, cam_settings) is False)
     if stopped and not record_all:
         return IDLE_RECHECK_S
     idle_wait = interval if record_all else IDLE_RECHECK_S
