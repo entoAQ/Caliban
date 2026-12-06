@@ -674,7 +674,10 @@ def gate_says(state, cam_settings, now=None, empty=False):
     else:
         if now < (g.get("error_until") or 0):
             return None, None
-        due = empty or now - asked >= GATE_BACKSTOP_S
+        # After a failed ask, ask again as soon as error_until is past: until
+        # an answer comes back the gate is unknown (None, the motion check),
+        # never "feeding" -- take_reading clears a motion-check stop on False.
+        due = empty or bool(g.get("error")) or now - asked >= GATE_BACKSTOP_S
         if not due:
             return False, None
     if due and g.get("paused"):
