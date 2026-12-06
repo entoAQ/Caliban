@@ -113,11 +113,37 @@ def set_health(state, **parts):
     health = state.setdefault("health", {"camera": "ok", "flash": "ok", "network": "ok"})
     message = parts.pop("message", None)
     health.update(parts)
-    # One line under the chips. Cleared once every part is ok again.
+    # One line under the chips: the latest message of a part still not ok
+    # (messages, by part; "_" for one tied to no part, as "Analyse refusée").
+    # A network blip's message must not hide the flash fault under it, nor
+    # outlive the network coming back.
+    msgs = health.setdefault("messages", {"_": health["message"]} if health.get("message") else {})
+    for k, v in parts.items():
+        if v == "ok":
+            msgs.pop(k, None)
     if message is not None:
-        health["message"] = message
-    elif all(health.get(k) == "ok" for k in ("camera", "flash", "network")):
+        bad = [k for k, v in parts.items() if v != "ok"]
+        key = bad[0] if len(bad) == 1 else "_"
+        msgs.pop(key, None)
+        msgs[key] = message
+    if message is None and all(health.get(k) == "ok" for k in ("camera", "flash", "network")):
+        msgs.clear()
+    if msgs:
+        health["message"] = list(msgs.values())[-1]
+    else:
         health.pop("message", None)
+
+
+def clear_health(state, *parts):
+    """Back to ok for each part now in "fail"/"down" -- something just showed
+    it working. A warning set just before a stop otherwise stayed up for the
+    whole stop: only an analysed reading cleared it, and a stop has none (and
+    Ignition's heartbeats said FAULT instead of NO_PRODUCT all along)."""
+    health = state.get("health") or {}
+    bad = {k: "ok" for k in parts if health.get(k) in ("fail", "down")}
+    if bad:
+        log("health: " + ", ".join(bad) + " working again")
+        set_health(state, **bad)
 
 
 # --- Camera -------------------------------------------------------------------
@@ -573,6 +599,9 @@ def mirror_state(state):
     try:
         decide.set_status(payload)
         _mirror.update(sig=sig, at=time.monotonic())
+        # Supabase answered: the network is up, readings or not (a stop has
+        # none to clear it). Shown on the next mirror, a minute later at most.
+        clear_health(state, "network")
         if _mirror["failing"]:
             log("mirror state sent again")
         _mirror["failing"] = False
@@ -616,8 +645,7 @@ def keep_flash_awake(state, cam_settings):
         state["last_flash_at"] = iso(now_utc())
         log(f"keep-alive flash (flash level {m.get('flash_level')})")
         judge_flash(state, m.get("flash_level"))
-        if state.get("health", {}).get("flash") == "fail":
-            set_health(state, flash="ok")
+        clear_health(state, "flash", "camera")
     except flashcam.FlashTiming:
         # The flash fired, and waking it is all a keep-alive is for. Over an
         # empty chute the light falls unevenly (darker at the top,
@@ -878,6 +906,9 @@ def take_reading(state):
         return interval
     state["last_capture"] = measured
     state["last_flash_at"] = iso(now_utc())
+    # A photo, flash fired (FlashNotFired / FlashTiming otherwise): both work,
+    # even over an empty chute that is not analysed.
+    clear_health(state, "camera", "flash")
 
     # Product in view? Decided on the pixel product share, which needs no
     # reference. The tile coverage against the empty-chute reference failed
