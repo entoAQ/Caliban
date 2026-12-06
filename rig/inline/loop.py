@@ -398,6 +398,14 @@ DECREASE_RUN_MAX_S = 4 * 3600
 LINE_STOP_RESET_S = 10 * 60
 
 
+def turns_confirmed():
+    """How many turns (adjusted / set) the ack file holds so far."""
+    try:
+        return sum(1 for a in screen.read_acks() if a.get("choice") in ("adjusted", "set"))
+    except Exception:
+        return 0
+
+
 def ack_runs(acks, history, decrease_below, unit="cm", reset_at=None):
     """(increase_run, decrease_run) for Caliban's turn limits (app/main.py
     inline_turn), from the confirmations, newest last; increase_run in
@@ -443,8 +451,13 @@ def ack_runs(acks, history, decrease_below, unit="cm", reset_at=None):
         if reset and t < reset:
             break
         if run == 0 and decrease_below is not None:
+            # Over a full window only (screen._decrease_overtaken's rule): the
+            # first decisions after the settle pool one or two photos, and one
+            # noisy photo at decrease_below ended the run, so decrease_pause
+            # never held (2026-11-29..12-06: 11 DIMINUER within 15 min this way).
             back = [p for p in history or [] if p.get("decision_pct") is not None
-                    and (p.get("at") or "") > a["at"] and p["decision_pct"] >= decrease_below]
+                    and (p.get("at") or "") > a["at"] and p["decision_pct"] >= decrease_below
+                    and (p.get("decision_n") is None or p["decision_n"] >= (p.get("decision_min") or 1))]
             if back:
                 break
         run += 1
@@ -950,6 +963,7 @@ def take_reading(state):
             + (f" ({sum(c['meo_n'] for c in clean)} off the dust)" if clean else "")
             + f", {sum(x['ms'] for x in p) / 1000:.1f} s for {len(p)} photo(s)")
 
+    turns_before = turns_confirmed()
     try:
         reply, error = request_reading(reading_id, paths, covers, det, state,
                                        record_only=("arret" if stopped else "mince" if thin else None)
@@ -982,6 +996,15 @@ def take_reading(state):
     judge_flash(state, level)
     if state.get("health", {}).get("flash") == "fail":
         set_health(state, flash="ok")
+
+    # A turn confirmed while this reading was being decided: the decision did
+    # not know about it (no settle), so its turn is the same need asked again.
+    # 2026-12-01..06: 8 DIMINUER confirmed twice 2-4 s apart this way. Shown
+    # (and sent to Ignition) as hold; the next reading starts the settle.
+    decided = reply.get("instruction") or ""
+    if (decided.startswith("increase") or decided == "decrease") and turns_confirmed() > turns_before:
+        log(f"{reading_id}: {decided} decided while a turn was being confirmed -- shown as hold")
+        reply = {**reply, "instruction": "hold"}
 
     taken = now_utc()
     state["reading"] = {
@@ -1046,6 +1069,8 @@ def take_reading(state):
     history.append({"id": reading_id, "at": iso(taken),
                     "estimate_pct": shown_pct if shown_pct is not None else reply.get("estimate_pct"),
                     "decision_pct": reply.get("decision_pct"),
+                    "decision_n": reply.get("decision_n"),
+                    "decision_min": reply.get("decision_min"),
                     "instruction": reply.get("instruction")})
     del history[:-HISTORY_KEEP]
     state["interval_s"] = int(reply.get("next_in_s") or DEFAULT_INTERVAL_S)
