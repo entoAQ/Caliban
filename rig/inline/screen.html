@@ -224,7 +224,12 @@ const TRIAL = { title: 'MODE ESSAI', bg: '#e0e7ff', border: '#6366f1', fg: '#312
 const IDLE = {
   stopped: { title: 'LIGNE ARRÊTÉE', sub: "Aucune lecture pendant l'arrêt — reprise automatique au redémarrage." },
   empty:   { title: 'PAS DE PRODUIT', sub: 'Trop peu de produit sur la chute pour une lecture — nouvel essai automatique.' },
+  dead:    { title: 'LECTURES INTERROMPUES', sub: "Le programme de lecture ne répond plus — prévenir l'AQ." },
 };
+// The loop saves next_at after every reading, stop or not; this far past it,
+// the loop has died or hangs, and whatever the file last said (a stop, an
+// empty chute, a turn) no longer describes anything (2026-12-06 review).
+const LOOP_LATE_MIN = 5;
 
 // A reading older than this no longer describes the product going past, so its
 // instruction is withdrawn rather than left on screen looking current.
@@ -344,7 +349,9 @@ function render() {
   renderOffline(s.connection);
 
   const line = s.line || {};
-  const idle = line.running === false ? 'stopped' : line.product === false ? 'empty' : null;
+  const late = s.next_at ? minsAgo(s.next_at) : s.updated_at ? minsAgo(s.updated_at) - 10 : 0;
+  const idle = late > LOOP_LATE_MIN ? 'dead'
+    : line.running === false ? 'stopped' : line.product === false ? 'empty' : null;
   const r = s.reading;
   if (!r || !r.at) {
     setLook('idle');
