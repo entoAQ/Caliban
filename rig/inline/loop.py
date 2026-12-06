@@ -828,7 +828,7 @@ def take_reading(state):
         # running chute). Not a real stop: no DIMINUER reset.
         log("gate feeding: clearing a stop left by the motion check")
         line.update(running=True, since=None, by=None)
-    stopped =paused is True or (paused is None and line_running(state, cam_settings) is False)
+    stopped = paused is True or (paused is None and line_running(state, cam_settings) is False)
     if stopped and not record_all:
         return IDLE_RECHECK_S
     idle_wait = interval if record_all else IDLE_RECHECK_S
