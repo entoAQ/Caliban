@@ -730,6 +730,7 @@ def gate_says(state, cam_settings, now=None, empty=False):
                 + ": no photos until it opens again")
             line = state.setdefault("line", {})
             line.update(running=False, since=iso(now_utc()), by="gate")
+            withdraw_pending(state, "gate pause")
         # Looked at every gate_poll_s even when the server is read less often,
         # so the keep-alive is never late (the flash sleeps after ~10 min).
         keep_flash_awake(state, cam_settings)
@@ -754,6 +755,16 @@ def empty_photo_wait(state, cam_settings):
         idle_wait_now[0] = True
         return int(wait_s)
     return IDLE_RECHECK_S
+
+
+def withdraw_pending(state, why):
+    """A stop ends any turn nobody confirmed: after it the chute carries other
+    product, and screen.shown_reading would otherwise bring that turn back
+    for up to PENDING_MAX_S once the readings resume (it only hid it while
+    the latest reading carried gate_hold). decide.py asks again if needed."""
+    p = state.pop("pending", None)
+    if p and p.get("id"):
+        log(f"{why}: unconfirmed {p.get('instruction')} from {p['id']} withdrawn")
 
 
 def resumed(state, g):
@@ -802,6 +813,7 @@ def line_running(state, cam_settings):
         if line.get("running") is not False:
             line["since"] = iso(now_utc())
             log(f"line stopped (motion {m['score']}, light {m['brightness']})")
+            withdraw_pending(state, "line stopped")
         line.update(running=False, motion=m["score"])
         keep_flash_awake(state, cam_settings)
     else:
@@ -1062,6 +1074,8 @@ def take_reading(state):
     instruction = reply.get("instruction") or ""
     if instruction.startswith("increase") or instruction == "decrease":
         state["pending"] = dict(state["reading"])
+    elif reply.get("gate_hold"):
+        withdraw_pending(state, f"gate hold ({reply.get('gate_hold')})")
     history = state.setdefault("history", [])
     # The trend's dots on the same scale as its decision line and thresholds:
     # calibrated when Caliban calibrates, the raw value otherwise.
