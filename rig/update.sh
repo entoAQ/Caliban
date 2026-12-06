@@ -70,12 +70,24 @@ fi
 echo "Updated ${before:0:7} -> ${after:0:7}:"
 git --no-pager log --oneline "$before..$after"
 
+# Every restart below is tried, whatever happened to the one before. Under
+# set -e, `systemctl status` (exit 3 for a unit not running -- a loop stopped
+# on purpose, which try-restart rightly leaves stopped) or one refused restart
+# ended the script there, and the screen and doctor kept the old code for
+# good: the next run had nothing new to pull (2026-12-06 review).
+failed=""
+restart() {   # restart|try-restart unit
+    if ! sudo systemctl "$1" "$2"; then
+        failed="$failed $2"
+    fi
+    echo
+    systemctl --no-pager --lines=0 status "$2" || true
+}
+
 # Only restart if the service is actually installed, so this stays useful
 # during setup and on any second Pi that is only being used interactively.
 if systemctl list-unit-files caliban-rig.service >/dev/null 2>&1; then
-    sudo systemctl restart caliban-rig
-    echo
-    systemctl --no-pager --lines=0 status caliban-rig
+    restart restart caliban-rig
 fi
 
 # The inline rig's capture loop (inline/loop.py). No busy-file deferral as for
@@ -88,9 +100,7 @@ fi
 # an update must not switch it back on underneath someone (2026-10-05: it
 # did, and the bench test hit "GPIO busy").
 if systemctl list-unit-files caliban-inline.service >/dev/null 2>&1; then
-    sudo systemctl try-restart caliban-inline
-    echo
-    systemctl --no-pager --lines=0 status caliban-inline
+    restart try-restart caliban-inline
 fi
 
 # The inline rig's destoner screen (inline/). screen.html is re-read on every
@@ -98,15 +108,16 @@ fi
 # only for screen.py -- but restarting costs the display a few seconds of
 # "Écran en redémarrage", which is cheaper than reasoning about which file moved.
 if systemctl list-unit-files caliban-inline-screen.service >/dev/null 2>&1; then
-    sudo systemctl try-restart caliban-inline-screen
-    echo
-    systemctl --no-pager --lines=0 status caliban-inline-screen
+    restart try-restart caliban-inline-screen
 fi
 
 # The inline rig's diagnostic (inline/doctor.py). Restarted last, so a doctor
 # that comes back broken has not stopped the two services above from updating.
 if systemctl list-unit-files caliban-doctor.service >/dev/null 2>&1; then
-    sudo systemctl try-restart caliban-doctor
-    echo
-    systemctl --no-pager --lines=0 status caliban-doctor
+    restart try-restart caliban-doctor
+fi
+
+if [ -n "$failed" ]; then
+    echo "Restart failed for:$failed -- the new code is on disk, the old one may still run there."
+    exit 1
 fi
